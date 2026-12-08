@@ -7,11 +7,15 @@ import logging
 import os
 import sys
 import time
+from typing import TYPE_CHECKING
 from pathlib import Path
 
 from gcoder.config import ConfigError, load_config
 from gcoder.hooks import HookConfigError, HookEngine, load_hooks
 from gcoder.permissions import PermissionMode
+
+if TYPE_CHECKING:
+    from gcoder.teams.manager import TeamManager
 
 
 def main() -> None:
@@ -75,6 +79,7 @@ def main() -> None:
 
     hook_engine = HookEngine(hooks) if hooks else None
 
+    # 单次提问模式：直接执行 prompt 并打印结果到 stdout
     if args.p is not None:
         output_format = getattr(args, "output_format", "text")
         asyncio.run(_run_prompt(config, permission_mode, hook_engine, args.p, output_format))
@@ -260,6 +265,7 @@ async def _run_prompt(config, permission_mode, hook_engine, prompt: str, output_
     total_output = 0
     tool_calls: list[dict] = []
 
+    # 执行主循环, agent 的运行时和输出呈现解耦
     async for event in agent.run(conv):
         if isinstance(event, StreamText):
             text_buf += event.text
@@ -350,6 +356,7 @@ async def _run_prompt(config, permission_mode, hook_engine, prompt: str, output_
     if not team_manager._teams:
         return
 
+    #  -p 模式下 lead 的团队知晓轮询循环，等待 teammate 完成
     for i in range(90):
         await asyncio.sleep(2)
         running = {k: not t.done() for k, t in task_manager._async_tasks.items()}
