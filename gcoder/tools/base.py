@@ -43,7 +43,7 @@ class Tool(ABC):
         适配Anthropic格式,其他格式在消费端进行适配
         '''
         schema = self.params_model.model_json_schema()
-        schema.pop("title", None)
+        schema.pop("title", None) # 删除 Pydantic 默认基于模型类名生成的顶层 title 字段
         return {
             "name": self.name,
             "description": self.description,

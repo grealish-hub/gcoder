@@ -43,6 +43,17 @@ class ReadFile(Tool):
         resolved = str(path.resolve())
 
         try:
+            # 先检查文件头，避免把含 NUL 字节的二进制内容作为文本返回。
+            with path.open("rb") as file:
+                if b"\x00" in file.read(512):
+                    return ToolResult(
+                        output=(
+                            f"Error: binary file detected: {params.file_path}. "
+                            "Use the Bash tool with an appropriate command-line utility "
+                            "to inspect this file."
+                        ),
+                        is_error=True,
+                    )
             text = path.read_text(encoding="utf-8")
         except Exception as e:
             return ToolResult(output=f"Error reading file: {e}", is_error=True)
