@@ -1,0 +1,162 @@
+# GCoder 完整配置样例
+# 对应 gcoder/validator.py 的 validate_config_structure()。
+# YAML 由 config.py 读取，此函数负责校验并补齐默认值。
+# 复制到工作目录的 .gcoder/config.yaml，修改地址、模型名并设置密钥后使用。
+# 本文件不会被自动加载；下列 example 地址和模型名都是占位符。
+# 所有顶层配置项均在下方列出；可选服务及动作以注释形式展示。
+
+# 1. 模型服务：必填，至少配置一个 provider。
+# 多个 provider 在 TUI 中供选择；-p 模式使用第一个。
+providers:
+  - name: my-compatible-model
+    # 可选值：anthropic / openai / openai-compat。
+    # openai 使用 Responses；openai-compat 使用 Chat Completions。
+    protocol: openai-compat
+    base_url: https://your-provider.example/v1
+    model: your-model-name
+    # 留空时从环境变量读取：anthropic -> ANTHROPIC_API_KEY，
+    # openai / openai-compat -> OPENAI_API_KEY。
+    # 此字段不会展开 ${ENV_VAR}；也可直接填写密钥。
+    api_key: ""
+    # 默认 false；当前 Anthropic 请求使用此开关。
+    thinking: false
+    # 非负整数；0 表示自动解析，正整数显式覆盖上下文窗口。
+    context_window: 0
+    # 非负整数；0 使用默认值：thinking=false 时 8192，否则 64000。
+    # 当前 Responses 客户端尚未将此值传给 API。
+    max_output_tokens: 0
+
+  # 需要时取消以下 provider 的注释，替换模型名。
+  # - name: anthropic-model
+  #   protocol: anthropic
+  #   base_url: https://api.anthropic.com
+  #   model: your-claude-model-name
+  #   api_key: ""
+  #   thinking: false
+  #   context_window: 0
+  #   max_output_tokens: 0
+  # - name: openai-model
+  #   protocol: openai
+  #   base_url: https://api.openai.com/v1
+  #   model: your-openai-model-name
+  #   api_key: ""
+  #   thinking: false
+  #   context_window: 0
+  #   max_output_tokens: 0
+
+# 2. 默认权限模式；命令行 --mode 优先。
+# 可选值：default / acceptEdits / plan / bypassPermissions。
+permission_mode: default
+
+# 3. MCP 服务：默认不连接任何服务。
+# 启用下列列表条目时，删除 [] 并保持条目缩进。
+# 每项必须有 name，command 与 url 二选一，不可同时存在。
+mcp_servers: []
+  # 本地 stdio 服务示例，需要自行提供对应可执行文件和参数。
+  # - name: local-service
+  #   command: /absolute/path/to/mcp-server
+  #   args: ["--example-option", "example-value"]
+  #   env:
+  #     # MCP 子进程 env 的值支持 ${ENV_VAR} 展开。
+  #     SERVICE_API_KEY: "${SERVICE_API_KEY}"
+  # 远程服务示例，替换为支持的 MCP HTTP 服务地址。
+  # - name: remote-service
+  #   url: https://your-mcp-server.example/mcp
+  #   headers:
+  #     # headers 当前直接传入，不支持 ${ENV_VAR} 自动展开。
+  #     Authorization: "Bearer replace-with-your-token"
+
+# 4. 生命周期 Hooks：默认不执行任何动作。
+# 启用下列条目时，删除 [] 并保持条目缩进。
+# 合法事件：session_start / session_end / turn_start / turn_end /
+# pre_tool_use / post_tool_use / pre_send / post_receive / startup /
+# shutdown / error / compact / permission_request / file_change / command_execute。
+# 事件名可通过校验不代表每种运行模式都会触发它。
+# action.type 支持 command / prompt / http / agent；agent 当前仅为占位实现。
+hooks: []
+  # prompt 动作：返回提示文本，不会额外调用模型。
+  # - id: read-reminder
+  #   event: pre_tool_use
+  #   # 可用字段：tool、event、args.<参数名>。
+  #   # 运算符：==、!=、=~（正则）、~=（通配符）。
+  #   # 可以用 && 或 || 连接条件，但同一表达式不能混用两者。
+  #   if: 'tool == "ReadFile" && args.file_path ~= "*.py"'
+  #   reject: false       # true 仅允许用于 pre_tool_use，拦截匹配的调用。
+  #   once: false         # true 表示该 Hook 仅执行一次。
+  #   async: false        # pre_tool_use 不允许 async: true。
+  #   action:
+  #     type: prompt
+  #     message: "正在读取：$TOOL_ARGS.file_path"
+  #     timeout: 30       # 正整数，默认 30；具体动作的超时行为由执行器决定。
+  # command 动作：执行 Shell 命令；仅在明确需要时启用。
+  # - id: tool-notification
+  #   event: post_tool_use
+  #   if: 'tool == "WriteFile"'
+  #   reject: false
+  #   once: false
+  #   async: false
+  #   action:
+  #     type: command
+  #     command: "echo File tool completed"
+  #     timeout: 30
+  # HTTP 动作：替换 URL 后用于发送通知。
+  # - id: turn-webhook
+  #   event: turn_end
+  #   action:
+  #     type: http
+  #     url: https://your-webhook.example/events
+  #     method: POST
+  #     headers:
+  #       Content-Type: application/json
+  #     body: '{"event":"$EVENT"}'
+  #     timeout: 30
+  # agent 动作字段示例：当前执行器未实现真正的 Agent 调用。
+  # - id: agent-placeholder
+  #   event: turn_end
+  #   action:
+  #     type: agent
+  #     prompt: "检查本轮任务的完成情况。"
+  #     timeout: 30
+# Hook 模板变量：$EVENT、$TOOL_NAME、$FILE_PATH、$MESSAGE、$ERROR、
+# $TOOL_ARGS.<参数名>；实际值取决于事件上下文。
+
+# 5. 子 Agent 是否启用 fork 能力，默认 true。
+enable_fork: true
+
+# 6. 是否加载内置 verification Agent，默认 false。
+enable_verification_agent: false
+
+# 7. Git worktree 设置。
+worktree:
+  # worktree 中需要链接共享的目录，必须是字符串列表。
+  symlink_directories:
+    - node_modules
+    - .venv
+    - vendor
+  # 过期清理任务运行间隔，单位：秒，必须为正整数。
+  stale_cleanup_interval: 3600
+  # 过期判定时长，单位：小时，必须为正整数。
+  stale_cutoff_hours: 24
+
+# 8. 队友运行方式，仅支持空字符串和 in-process。
+# 空字符串由程序按环境选择后端；in-process 使用进程内方式。
+teammate_mode: ""
+
+# 9. 是否启用协调者模式，默认 false。
+# 开启后主 Agent 的工具集会收窄，用于调度队友工作。
+enable_coordinator_mode: false
+
+# 10. OS 沙箱，仅在接入沙箱的运行路径中生效（普通 TUI 已接入）。
+# Linux 需要 bwrap，macOS 使用 sandbox-exec；-p 尚未挂载此沙箱。
+sandbox:
+  enabled: false
+  # 自动放行通过检查的 Bash 命令；确认后端实际可用后再开启。
+  auto_allow: false
+  # 控制沙箱内命令联网，不影响 GCoder 自身请求模型 API。
+  network_enabled: false
+
+# 多层配置注意：按用户 config.yaml、项目 config.yaml、config.local.yaml 加载。
+# 每个文件都需要有效 providers；后层 providers 整体替换前层。
+# mcp_servers 按 name 合并，hooks 追加，enable_fork 按后层值覆盖。
+# 其他开关并非都能通过后层 false 重置；worktree 当前未在合并函数中覆盖。
+# 建议将需要保持一致的完整设置放在同一份配置中。
