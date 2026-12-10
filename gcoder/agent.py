@@ -259,38 +259,6 @@ class _ToolExecResult:
     elapsed: float
 
 
-class StreamingExecutor:
-    def __init__(self) -> None:
-        self._tasks: list[tuple[int, asyncio.Task[_ToolExecResult]]] = []
-        self._order = 0
-
-    def submit(
-        self,
-        coro: Any,
-    ) -> None:
-        task = asyncio.create_task(coro)
-        self._tasks.append((self._order, task))
-        self._order += 1
-
-    async def collect_results(self) -> list[_ToolExecResult]:
-        if not self._tasks:
-            return []
-        tasks = [t for _, t in sorted(self._tasks, key=lambda x: x[0])]
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-        out: list[_ToolExecResult] = []
-        for r in results:
-            if isinstance(r, Exception):
-                out.append(_ToolExecResult(
-                    tool_id="",
-                    tool_name="",
-                    result=ToolResult(output=f"Tool execution error: {r}", is_error=True),
-                    elapsed=0.0,
-                ))
-            else:
-                out.append(r)
-        return out
-
-
 # ---------------------------------------------------------------------------
 # Agent 主循环
 # ---------------------------------------------------------------------------
@@ -579,24 +547,9 @@ class Agent:
                 yield ErrorEvent(message=compact_result)
 
             collector = StreamCollector()
-            executor = StreamingExecutor()
-            deferred_tool_calls: list[ToolCallComplete] = []
             llm_stream = self.client.stream(conversation, system=system, tools=tools)
             async for event in collector.consume(llm_stream):
-                # 流式工具执行：收到完整 tool_use 就立刻提交执行，不等整个响应结束
-                if isinstance(event, ToolUseEvent):
-                    tc = collector.response.tool_calls[-1]
-                    # 需要交互式权限确认的工具延迟到流结束后顺序执行
-                    tool = self.registry.get(tc.tool_name)
-                    needs_ask = False
-                    if tool and self.permission_checker:
-                        decision = self.permission_checker.check(tool, tc.arguments)
-                        needs_ask = decision.effect == "ask"
-                    if needs_ask:
-                        deferred_tool_calls.append(tc)
-                    else:
-                        executor.submit(self._execute_single_tool_direct(tc))
-                yield event 
+                yield event
 
             # 汇总好的完整的文本,工具调用信息,token信息
             response = collector.response
@@ -713,60 +666,53 @@ class Agent:
                 if is_spill_readback(tc.tool_name, tc.arguments, self.session_dir)
             }
 
-            # 收集流式执行器中已提交的工具结果（工具在 LLM 流式输出期间已开始执行）
+            # 按模型给出的顺序执行批次；需要确认的调用也作为顺序屏障。
             tool_results: list[ToolResultBlock] = []
-            streaming_results = await executor.collect_results()
+            for batch in partition_tool_calls(response.tool_calls, self.registry):
+                pending: list[ToolCallComplete] = []
 
-            for br in streaming_results:
-                content = self._maybe_persist_or_truncate(
-                    br.tool_id, br.result.output, exempt_ids
-                )
-                tool_results.append(
-                    ToolResultBlock(
-                        tool_use_id=br.tool_id,
-                        content=content,
-                        is_error=br.result.is_error,
+                async def execute_pending() -> list[_ToolExecResult]:
+                    if not pending:
+                        return []
+                    results = await self._execute_batch_parallel(pending)
+                    pending.clear()
+                    return results
+
+                batch_results: list[_ToolExecResult] = []
+                for tc in batch.calls:
+                    tool = self.registry.get(tc.tool_name)
+                    needs_ask = bool(
+                        tool and self.permission_checker
+                        and self.permission_checker.check(tool, tc.arguments).effect == "ask"
                     )
-                )
-                yield ToolResultEvent(
-                    tool_id=br.tool_id,
-                    tool_name=br.tool_name,
-                    output=br.result.output,
-                    is_error=br.result.is_error,
-                    elapsed=br.elapsed,
-                )
+                    if batch.concurrent and not needs_ask:
+                        pending.append(tc)
+                        continue
 
-            # 需要交互式权限确认的工具，在流结束后顺序执行
-            for tc in deferred_tool_calls:
-                result: ToolResult | None = None
-                elapsed = 0.0
+                    batch_results.extend(await execute_pending())
+                    result: ToolResult | None = None
+                    elapsed = 0.0
+                    async for item in self._execute_tool(tc):
+                        if isinstance(item, PermissionRequest):
+                            yield item
+                        else:
+                            result, elapsed = item
+                    if result is None:
+                        result = ToolResult(output="Error: no result from tool", is_error=True)
+                    batch_results.append(_ToolExecResult(tc.tool_id, tc.tool_name, result, elapsed))
 
-                async for item in self._execute_tool(tc):
-                    if isinstance(item, PermissionRequest):
-                        yield item
-                    else:
-                        result, elapsed = item
-
-                if result is None:
-                    result = ToolResult(output="Error: no result from tool", is_error=True)
-
-                content = self._maybe_persist_or_truncate(
-                    tc.tool_id, result.output, exempt_ids
-                )
-                tool_results.append(
-                    ToolResultBlock(
-                        tool_use_id=tc.tool_id,
-                        content=content,
-                        is_error=result.is_error,
+                batch_results.extend(await execute_pending())
+                for br in batch_results:
+                    content = self._maybe_persist_or_truncate(
+                        br.tool_id, br.result.output, exempt_ids
                     )
-                )
-                yield ToolResultEvent(
-                    tool_id=tc.tool_id,
-                    tool_name=tc.tool_name,
-                    output=result.output,
-                    is_error=result.is_error,
-                    elapsed=elapsed,
-                )
+                    tool_results.append(ToolResultBlock(
+                        tool_use_id=br.tool_id, content=content, is_error=br.result.is_error
+                    ))
+                    yield ToolResultEvent(
+                        tool_id=br.tool_id, tool_name=br.tool_name,
+                        output=br.result.output, is_error=br.result.is_error, elapsed=br.elapsed,
+                    )
 
             exit_plan_called = any(
                 tc.tool_name == "ExitPlanMode" for tc in response.tool_calls
@@ -1193,24 +1139,27 @@ class Agent:
             }
 
             tool_results: list[ToolResultBlock] = []
-            for tc in response.tool_calls:
-                if event_callback:
-                    event_callback({
-                        "type": "tool_use",
-                        "toolName": tc.tool_name,
-                        "args": tc.arguments,
-                    })
-                result = await self._execute_tool_noninteractive(tc)
-                content = self._maybe_persist_or_truncate(
-                    tc.tool_id, result.output, exempt_ids
-                )
-                tool_results.append(
-                    ToolResultBlock(
-                        tool_use_id=tc.tool_id,
-                        content=content,
-                        is_error=result.is_error,
+            for batch in partition_tool_calls(response.tool_calls, self.registry):
+                for tc in batch.calls:
+                    if event_callback:
+                        event_callback({
+                            "type": "tool_use",
+                            "toolName": tc.tool_name,
+                            "args": tc.arguments,
+                        })
+                if batch.concurrent:
+                    results = await asyncio.gather(
+                        *(self._execute_tool_noninteractive(tc) for tc in batch.calls)
                     )
-                )
+                else:
+                    results = [await self._execute_tool_noninteractive(batch.calls[0])]
+                for tc, result in zip(batch.calls, results):
+                    content = self._maybe_persist_or_truncate(
+                        tc.tool_id, result.output, exempt_ids
+                    )
+                    tool_results.append(ToolResultBlock(
+                        tool_use_id=tc.tool_id, content=content, is_error=result.is_error
+                    ))
 
             # 聚合预算：一轮并行工具的结果落在同一条消息里，单条阈值管不住合计超限的情况。进历史前把整批处理完，消息一出生就是终态
             apply_tool_result_budget(tool_results, self.session_dir, exempt_ids)
