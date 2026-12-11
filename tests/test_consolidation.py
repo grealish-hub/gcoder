@@ -51,67 +51,82 @@ def setup_test_memories(mem_dir: str):
 # 门控逻辑单元测试
 # =========================================================================
 
-def test_lock_first_acquire():
-    from gcoder.memory.consolidation import _read_last_consolidated_at, _try_acquire_lock
-
-    with tempfile.TemporaryDirectory() as d:
-        assert _read_last_consolidated_at(d) == 0
-
-        prior = _try_acquire_lock(d)
-        assert prior is not None
-        assert prior == 0
-
-        # 锁文件应该存在
-        lock_file = os.path.join(d, ".consolidate-lock")
-        assert os.path.exists(lock_file)
-        assert Path(lock_file).read_text().strip() == str(os.getpid())
-
-
-def test_lock_blocks_when_held():
+def test_lock_blocks_until_released(tmp_path):
     from gcoder.memory.consolidation import _try_acquire_lock
 
-    with tempfile.TemporaryDirectory() as d:
-        _try_acquire_lock(d)
-        # 同一进程再次获取应该被阻塞
-        assert _try_acquire_lock(d) is None
+    lock = _try_acquire_lock(str(tmp_path))
+    assert lock is not None
+    try:
+        assert _try_acquire_lock(str(tmp_path)) is None
+    finally:
+        lock.close()
+    replacement = _try_acquire_lock(str(tmp_path))
+    assert replacement is not None
+    replacement.close()
 
 
-def test_lock_reclaims_dead_pid():
+def test_lock_is_exclusive_across_processes_and_released_on_exit(tmp_path):
+    import subprocess
+    import sys
     from gcoder.memory.consolidation import _try_acquire_lock
 
-    with tempfile.TemporaryDirectory() as d:
-        lock_file = os.path.join(d, ".consolidate-lock")
-        Path(lock_file).write_text("999999999")
-        prior = _try_acquire_lock(d)
-        assert prior is not None
+    script = """
+import sys
+from gcoder.memory.consolidation import _try_acquire_lock
+print('ready', flush=True)
+sys.stdin.readline()
+lock = _try_acquire_lock(sys.argv[1])
+print('acquired' if lock else 'blocked', flush=True)
+if lock:
+    sys.stdin.readline()
+    lock.close()
+"""
+    processes = [subprocess.Popen([sys.executable, "-c", script, str(tmp_path)],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True)
+                 for _ in range(4)]
+    try:
+        for process in processes:
+            assert process.stdout.readline().strip() == "ready"
+        for process in processes:
+            process.stdin.write("go\n")
+            process.stdin.flush()
+        results = [process.stdout.readline().strip() for process in processes]
+        assert results.count("acquired") == 1
+        assert results.count("blocked") == 3
+        assert _try_acquire_lock(str(tmp_path)) is None
+        winner = processes[results.index("acquired")]
+        winner.kill()
+        winner.wait(timeout=10)
+        lock = _try_acquire_lock(str(tmp_path))
+        assert lock is not None
+        lock.close()
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+            process.communicate(timeout=10)
 
 
-def test_lock_rollback_deletes_on_zero():
-    from gcoder.memory.consolidation import _try_acquire_lock, _rollback_lock
+@pytest.mark.asyncio
+async def test_consolidation_releases_lock_and_records_only_success(tmp_path):
+    from unittest.mock import AsyncMock
+    from gcoder.memory.consolidation import MemoryConsolidator, _read_last_consolidated_at, _try_acquire_lock
 
-    with tempfile.TemporaryDirectory() as d:
-        _try_acquire_lock(d)
-        _rollback_lock(d, 0)
-        assert not os.path.exists(os.path.join(d, ".consolidate-lock"))
-
-
-def test_lock_rollback_restores_mtime():
-    import time
-    from gcoder.memory.consolidation import _try_acquire_lock, _rollback_lock
-
-    with tempfile.TemporaryDirectory() as d:
-        lock_file = os.path.join(d, ".consolidate-lock")
-        old_time = time.time() - 48 * 3600
-        Path(lock_file).write_text("99999")
-        os.utime(lock_file, (old_time, old_time))
-
-        prior = _try_acquire_lock(d)
-        assert prior is not None and prior > 0
-
-        _rollback_lock(d, prior)
-
-        restored_ms = int(os.stat(lock_file).st_mtime * 1000)
-        assert abs(restored_ms - prior) < 1000
+    consolidator = MemoryConsolidator(str(tmp_path))
+    mem_dir = Path(consolidator._mem_dir)
+    lock = _try_acquire_lock(str(mem_dir))
+    consolidator._do_consolidation = AsyncMock(side_effect=RuntimeError("failed"))
+    await consolidator._run(None, None, "anthropic", [], lock)
+    assert _read_last_consolidated_at(str(mem_dir)) == 0
+    lock = _try_acquire_lock(str(mem_dir))
+    assert lock is not None
+    consolidator._do_consolidation = AsyncMock()
+    await consolidator._run(None, None, "anthropic", [], lock)
+    assert _read_last_consolidated_at(str(mem_dir)) > 0
+    lock = _try_acquire_lock(str(mem_dir))
+    assert lock is not None
+    lock.close()
 
 
 def test_prompt_contains_all_phases():

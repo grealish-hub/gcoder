@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import signal
 import time
 from pathlib import Path
 from typing import Any
@@ -23,7 +22,7 @@ DEFAULT_MIN_HOURS = 24
 DEFAULT_MIN_SESSIONS = 5
 SCAN_THROTTLE_MS = 10 * 60 * 1000
 LOCK_FILE = ".consolidate-lock"
-HOLDER_STALE_MS = 60 * 60 * 1000
+GUARD_FILE = ".consolidate-guard"
 
 
 class MemoryConsolidator:
@@ -70,21 +69,22 @@ class MemoryConsolidator:
         if len(session_ids) < self._min_sessions:
             return
 
-        # 获取锁
-        prior_mtime = _try_acquire_lock(self._mem_dir)
-        if prior_mtime is None:
+        # 操作系统锁必须一直持有到后台任务结束。
+        lock = _try_acquire_lock(self._mem_dir)
+        if lock is None:
             return
-
-        logger.debug(
-            "[consolidation] firing — %.1fh since last, %d sessions",
-            hours_since,
-            len(session_ids),
-        )
-
-        # 后台执行
-        asyncio.ensure_future(
-            self._run(client, conversation, protocol, session_ids, prior_mtime)
-        )
+        try:
+            # 获取锁之前的门控结果可能已过期，持锁后重新检查。
+            last_at = _read_last_consolidated_at(self._mem_dir)
+            hours_since = (time.time() * 1000 - last_at) / 3_600_000
+            session_ids = _list_sessions_since(self._work_dir, last_at)
+            if hours_since < self._min_hours or len(session_ids) < self._min_sessions:
+                lock.close()
+                return
+            asyncio.ensure_future(self._run(client, conversation, protocol, session_ids, lock))
+        except BaseException:
+            lock.close()
+            raise
 
     async def _run(
         self,
@@ -92,15 +92,16 @@ class MemoryConsolidator:
         conversation: Any,
         protocol: str,
         session_ids: list[str],
-        prior_mtime: int,
+        lock: Any,
     ) -> None:
         try:
-            await self._do_consolidation(
-                client, conversation, protocol, session_ids
-            )
+            await self._do_consolidation(client, conversation, protocol, session_ids)
+            # 仅成功后更新时间门；guard 文件始终保留，避免锁定不同 inode。
+            Path(_lock_path(self._mem_dir)).write_text(str(os.getpid()))
         except Exception:
-            logger.debug("[consolidation] failed, rolling back lock")
-            _rollback_lock(self._mem_dir, prior_mtime)
+            logger.exception("[consolidation] failed")
+        finally:
+            lock.close()
 
     async def _do_consolidation(
         self,
@@ -163,8 +164,8 @@ class MemoryConsolidator:
 # 锁文件管理
 # ---------------------------------------------------------------------------
 """
-锁文件就是一个普通文件,保存着当前占有锁的进程 ID(PID)
-操作系统的文件系统层维护的元数据 st_mtime 被代码用来作为文件的最后修改时间
+guard 文件用于操作系统互斥锁，保持文件存在以确保各进程锁定同一个文件。
+.consolidate-lock 保留为上次成功整理的时间标记。
 """
 
 def _lock_path(mem_dir: str) -> str:
@@ -180,75 +181,35 @@ def _read_last_consolidated_at(mem_dir: str) -> int:
         return 0
 
 
-def _try_acquire_lock(mem_dir: str) -> int | None:
-    """获取锁。成功返回旧 mtime(ms),失败返回 None。"""
-    path = _lock_path(mem_dir)
-    mtime_ms: int | None = None
-    holder_pid: int | None = None
-
-    # 查看锁文件中的标记(PID)
-    if os.path.exists(path):
-        try:
-            mtime_ms = int(os.stat(path).st_mtime * 1000) # 获取旧的修改时间,用于判断和回滚
-            raw = Path(path).read_text().strip()
-            holder_pid = int(raw) if raw else None
-        except (ValueError, OSError):
-            pass
-
-    # 判断其他人是否持有锁
-    if mtime_ms is not None and time.time() * 1000 - mtime_ms < HOLDER_STALE_MS:
-        if holder_pid is not None and _is_process_running(holder_pid):
-            return None
-
-    os.makedirs(mem_dir, exist_ok=True) # 写文件前先确保目录存在
-    Path(path).write_text(str(os.getpid()))
-
-    # 回读验证, 解决多进程竞争
+def _try_acquire_lock(mem_dir: str):
+    """非阻塞地获取进程锁；返回打开的文件，关闭它即可释放锁。"""
+    os.makedirs(mem_dir, exist_ok=True)
+    lock = open(os.path.join(mem_dir, GUARD_FILE), "a+b")
     try:
-        verify = Path(path).read_text().strip()
-        if int(verify) != os.getpid():
-            return None
-    except (ValueError, OSError):
-        return None
-
-    return mtime_ms if mtime_ms is not None else 0
-
-
-def _rollback_lock(mem_dir: str, prior_mtime: int) -> None:
-    """回滚,当后台整理记忆失败时,撤销对锁文件的修改"""
-    path = _lock_path(mem_dir)
-    try:
-        # 如果是新锁(此前没有锁文件),则直接删除锁文件
-        if prior_mtime == 0:
-            os.unlink(path)
-            return
-        
-        Path(path).write_text("")
-        t = prior_mtime / 1000
-        os.utime(path, (t, t))
-    except OSError:
-        pass
-
-
-def _is_process_running(pid: int) -> bool:
-    # Windows 下使用 OpenProcess 检查进程是否存在
-    if os.name == "nt":
-        import ctypes
-        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        h = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-        if h:
-            ctypes.windll.kernel32.CloseHandle(h)
-            return True
-        return False
-    
-    # Linux 下使用 kill 检查进程是否存在
-    try:
-        os.kill(pid, 0)
-        return True
-    except (ProcessLookupError, PermissionError):
-        return False
-    except OSError:
-        return False
+        if os.name == "nt":
+            import msvcrt
+            # Windows 按字节加锁。文件保留一个字节，所有进程锁定同一区间。
+            lock.seek(0, os.SEEK_END)
+            if lock.tell() == 0:
+                lock.write(b"0")
+                lock.flush()
+            lock.seek(0)
+            try:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError:
+                lock.close()
+                return None
+        else:
+            import fcntl
+            try:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                lock.close()
+                return None
+    except BaseException:
+        lock.close()
+        raise
+    return lock
 
 
 # ---------------------------------------------------------------------------
