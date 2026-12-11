@@ -99,7 +99,6 @@ def main() -> None:
         return
 
     from gcoder.app import GCoderApp
-    from gcoder.driver import NoAltScreenDriver
 
     app = GCoderApp(
         providers=config.providers,
@@ -111,7 +110,6 @@ def main() -> None:
         worktree_config=config.worktree,
         teammate_mode=config.teammate_mode,
         enable_coordinator_mode=config.enable_coordinator_mode,
-        driver_class=NoAltScreenDriver,
         sandbox_config=config.sandbox,
     )
     app.run()
