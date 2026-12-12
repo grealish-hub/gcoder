@@ -4,9 +4,10 @@ import asyncio
 import pytest
 from pydantic import BaseModel
 
-from gcoder.agent import Agent, PermissionRequest, PermissionResponse, ToolResultEvent
+from gcoder.agent import Agent, HookEvent, PermissionRequest, PermissionResponse, ToolResultEvent
 from gcoder.client import LLMClient
 from gcoder.conversation import ConversationManager
+from gcoder.hooks import Action, Hook, HookEngine
 from gcoder.permissions import Decision, PermissionMode
 from gcoder.tools import ToolRegistry
 from gcoder.tools.base import Tool, ToolCallComplete, ToolResult, StreamEnd, TextDelta
@@ -120,3 +121,42 @@ async def test_permission_request_is_ordered_barrier(answer):
     assert log == expected
     assert [r.tool_id for r in results] == list("ABC")
     assert results[1].is_error == (answer == PermissionResponse.DENY)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["Unsafe", "Safe"])
+@pytest.mark.parametrize("reject", [False, True])
+async def test_main_loop_tool_hooks(tool_name, reject, tmp_path):
+    log = []
+    agent = setup_agent([("A", tool_name), ("B", tool_name)], log)
+    agent.work_dir = str(tmp_path)
+    agent.hook_engine = HookEngine([
+        Hook(
+            id="pre", event="pre_tool_use", reject=reject,
+            action=Action(type="prompt", message="pre $TOOL_NAME $TOOL_ARGS.label"),
+        ),
+        Hook(
+            id="post", event="post_tool_use",
+            action=Action(type="prompt", message="post $TOOL_NAME $TOOL_ARGS.label"),
+        ),
+    ])
+    conversation = ConversationManager()
+    conversation.add_user_message("run")
+    events = [event async for event in agent.run(conversation)]
+    results = [event for event in events if isinstance(event, ToolResultEvent)]
+    hooks = [event for event in events if isinstance(event, HookEvent)]
+
+    assert [result.tool_id for result in results] == ["A", "B"]
+    assert all(result.is_error == reject for result in results)
+    assert sorted(event.output for event in hooks if event.hook_id == "pre") == [
+        f"pre {tool_name} A", f"pre {tool_name} B",
+    ]
+    if reject:
+        assert log == []
+        assert all("Hook rejected: pre" in result.output for result in results)
+        assert not any(event.hook_id == "post" for event in hooks)
+    else:
+        assert sorted(log) == ["end A", "end B", "start A", "start B"]
+        assert sorted(event.output for event in hooks if event.hook_id == "post") == [
+            f"post {tool_name} A", f"post {tool_name} B",
+        ]

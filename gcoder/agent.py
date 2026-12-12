@@ -771,6 +771,7 @@ class Agent:
     async def _execute_single_tool_direct(
         self, tc: ToolCallComplete
     ) -> _ToolExecResult:
+        """并发批次中的单个工具调用,不会权限请求"""
         tool = self.registry.get(tc.tool_name)
         start = time.monotonic()
 
@@ -791,6 +792,22 @@ class Agent:
                 elapsed=time.monotonic() - start,
             )
 
+        if self.hook_engine:
+            hook_ctx = self._build_hook_context(
+                "pre_tool_use",
+                tool_name=tc.tool_name,
+                tool_args=tc.arguments,
+                file_path=self._infer_file_path(tc.arguments),
+            )
+            rejection = await self.hook_engine.run_pre_tool_hooks(hook_ctx)
+            if rejection is not None:
+                return _ToolExecResult(
+                    tool_id=tc.tool_id,
+                    tool_name=tc.tool_name,
+                    result=ToolResult(output=f"Hook rejected: {rejection.reason}", is_error=True),
+                    elapsed=time.monotonic() - start,
+                )
+
         if self.permission_checker:
             decision = self.permission_checker.check(tool, tc.arguments)
             if decision.effect == "deny":
@@ -809,6 +826,15 @@ class Agent:
         except Exception as e:
             result = ToolResult(output=f"Tool execution error: {e}", is_error=True)
 
+        if self.hook_engine:
+            hook_ctx = self._build_hook_context(
+                "post_tool_use",
+                tool_name=tc.tool_name,
+                tool_args=tc.arguments,
+                file_path=self._infer_file_path(tc.arguments),
+            )
+            await self.hook_engine.run_hooks("post_tool_use", hook_ctx)
+
         self._snapshot_for_recovery(tc, result)
 
         return _ToolExecResult(
@@ -822,12 +848,14 @@ class Agent:
     async def _execute_batch_parallel(
         self, calls: list[ToolCallComplete]
     ) -> list[_ToolExecResult]:
+        """把多个单工具执行任务同时启动"""
         tasks = [self._execute_single_tool_direct(tc) for tc in calls]
         return list(await asyncio.gather(*tasks))
 
     async def _execute_tool(
         self, tc: ToolCallComplete
     ) -> AsyncIterator[tuple[ToolResult, float] | PermissionRequest]:
+        """一次工具调用,会权限请求"""
         tool = self.registry.get(tc.tool_name)
         start = time.monotonic()
 
@@ -848,6 +876,19 @@ class Agent:
             elapsed = time.monotonic() - start
             yield result, elapsed
             return
+
+        if self.hook_engine:
+            hook_ctx = self._build_hook_context(
+                "pre_tool_use",
+                tool_name=tc.tool_name,
+                tool_args=tc.arguments,
+                file_path=self._infer_file_path(tc.arguments),
+            )
+            rejection = await self.hook_engine.run_pre_tool_hooks(hook_ctx)
+            if rejection is not None:
+                result = ToolResult(output=f"Hook rejected: {rejection.reason}", is_error=True)
+                yield result, time.monotonic() - start
+                return
 
         # 权限检查
         if self.permission_checker:
@@ -905,6 +946,15 @@ class Agent:
             result = ToolResult(
                 output=f"Tool execution error: {e}", is_error=True
             )
+
+        if self.hook_engine:
+            hook_ctx = self._build_hook_context(
+                "post_tool_use",
+                tool_name=tc.tool_name,
+                tool_args=tc.arguments,
+                file_path=self._infer_file_path(tc.arguments),
+            )
+            await self.hook_engine.run_hooks("post_tool_use", hook_ctx)
 
         self._snapshot_for_recovery(tc, result)
 
@@ -1003,6 +1053,7 @@ class Agent:
         self, task: str, conversation: ConversationManager | None = None,
         event_callback: Callable[[dict[str, Any]], None] | None = None,
     ) -> str:
+        """也负责完整的模型与工具循环,只返回最终结果.可报告部分进度,不可与用户交互.用于子Agent,队友任务场景"""
         if conversation is None:
             conversation = ConversationManager()
 
