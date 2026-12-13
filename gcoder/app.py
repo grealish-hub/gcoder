@@ -633,6 +633,7 @@ class GCoderApp(App):
         self.session: Session | None = None
         self.memory_manager: MemoryManager | None = None
         self._instructions_content: str = ""
+        self._resume_candidates: list[str] = []
         self.command_registry = CommandRegistry()
         register_all_commands(self.command_registry)
         self.skill_loader: SkillLoader | None = None
@@ -1045,6 +1046,7 @@ class GCoderApp(App):
             memory_manager=self.memory_manager,
             ui=self,
             config={
+                "_resume_candidates": self._resume_candidates,
                 "registry": self.command_registry,
                 "set_session": self._set_session,
                 "set_conversation": self._set_conversation,

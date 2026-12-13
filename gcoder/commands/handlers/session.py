@@ -48,6 +48,7 @@ async def handle_session(ctx: CommandContext) -> None:
         if not session_id:
             metas = sm.list()
             if not metas:
+                ctx.config.setdefault("_resume_candidates", []).clear()
                 ctx.ui.add_system_message("没有已保存的会话。")
                 return
             lines: list[str] = ["可恢复的会话（使用 /session resume <id> 或 /session resume <序号>）："]
@@ -56,13 +57,18 @@ async def handle_session(ctx: CommandContext) -> None:
                 title = m.title or "(未命名)"
                 lines.append(f"  {i}. [{m.id[:8]}]  {title}  ({m.message_count} msgs, {ts})")
             ctx.ui.add_system_message("\n".join(lines))
-            ctx.config["_resume_candidates"] = [m.id for m in metas[:15]]
+            ctx.config.setdefault("_resume_candidates", [])[:] = [m.id for m in metas[:15]]
             return
         candidates = ctx.config.get("_resume_candidates", [])
-        if session_id.isdigit() and candidates:
+        if session_id.isdigit():
+            if not candidates:
+                ctx.ui.add_system_message("请先使用 /session resume 查看可恢复的会话列表")
+                return
             idx = int(session_id) - 1
-            if 0 <= idx < len(candidates):
-                session_id = candidates[idx]
+            if not 0 <= idx < len(candidates):
+                ctx.ui.add_system_message(f"会话序号超出范围，请输入 1 到 {len(candidates)}")
+                return
+            session_id = candidates[idx]
         result = sm.resume(session_id)
         if result is None:
             ctx.ui.add_system_message(f"会话未找到: {session_id}")
