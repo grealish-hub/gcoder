@@ -511,6 +511,7 @@ class AgentTool(Tool):
 
         # 构造把本 gcoder 拉起为队友 worker 模式的命令，cd 到该队友的 worktree
         cli_command = build_teammate_cli(team_name, teammate_name, wt.path)
+        
         # tmux/iTerm workers do not necessarily inherit the lead process environment.
         # Only identifiers and a local credentials file path go into the command.
         from gcoder.observability import current_trace_context

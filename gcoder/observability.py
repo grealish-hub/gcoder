@@ -224,7 +224,24 @@ def model_stream(fn):
                     elif isinstance(event, ToolCallComplete):
                         calls.append(asdict(event))
                     elif isinstance(event, StreamEnd):
-                        update(span, usage_details={'input': event.input_tokens + event.cache_read + event.cache_creation, 'output': event.output_tokens}, metadata={'protocol': type(self).__name__, 'stop_reason': event.stop_reason, 'cache_read': event.cache_read, 'cache_creation': event.cache_creation})
+                        # Keep cache hits separate so Langfuse can apply their
+                        # lower per-token price. Cache creation is treated as
+                        # regular input because the configured price table has
+                        # no separate cache-write rate.
+                        update(
+                            span,
+                            usage_details={
+                                'input': event.input_tokens + event.cache_creation,
+                                'input_cached_tokens': event.cache_read,
+                                'output': event.output_tokens,
+                            },
+                            metadata={
+                                'protocol': type(self).__name__,
+                                'stop_reason': event.stop_reason,
+                                'cache_read': event.cache_read,
+                                'cache_creation': event.cache_creation,
+                            },
+                        )
                     yield event
             finally:
                 update(span, output={'text': ''.join(text), 'tool_calls': calls})
