@@ -11,7 +11,7 @@ from typing import Any, AsyncIterator, Callable
 
 from pydantic import ValidationError
 
-from gcoder.observability import task_stream, task_async, tool_async, tool_stream
+from gcoder.observability import task_stream, task_async, tool_async, tool_stream, tool_phase, update, record_permission
 from gcoder.client import LLMClient
 from gcoder.context import (
     MAX_OUTPUT_CHARS,
@@ -802,7 +802,10 @@ class Agent:
                 tool_args=tc.arguments,
                 file_path=self._infer_file_path(tc.arguments),
             )
-            rejection = await self.hook_engine.run_pre_tool_hooks(hook_ctx)
+            with tool_phase("hook.pre_tool_use", enabled=bool(
+                self.hook_engine.find_matching_hooks("pre_tool_use", hook_ctx)
+            )) as phase:
+                rejection = await self.hook_engine.run_pre_tool_hooks(hook_ctx)
             if rejection is not None:
                 return _ToolExecResult(
                     tool_id=tc.tool_id,
@@ -812,7 +815,10 @@ class Agent:
                 )
 
         if self.permission_checker:
-            decision = self.permission_checker.check(tool, tc.arguments)
+            with tool_phase("permission.check") as phase:
+                decision = self.permission_checker.check(tool, tc.arguments)
+                update(phase, output={"decision": decision.effect})
+            record_permission(decision=decision.effect)
             if decision.effect == "deny":
                 return _ToolExecResult(
                     tool_id=tc.tool_id,
@@ -822,8 +828,12 @@ class Agent:
                 )
 
         try:
-            params = tool.params_model.model_validate(tc.arguments)
-            result = await tool.execute(params)
+            with tool_phase("tool.validate") as phase:
+                params = tool.params_model.model_validate(tc.arguments)
+            with tool_phase("tool.execute") as phase:
+                result = await tool.execute(params)
+                update(phase, output={"is_error": result.is_error},
+                       **({"level": "ERROR"} if result.is_error else {}))
         except ValidationError as e:
             result = ToolResult(output=f"Parameter validation error: {e}", is_error=True)
         except Exception as e:
@@ -836,7 +846,10 @@ class Agent:
                 tool_args=tc.arguments,
                 file_path=self._infer_file_path(tc.arguments),
             )
-            await self.hook_engine.run_hooks("post_tool_use", hook_ctx)
+            with tool_phase("hook.post_tool_use", enabled=bool(
+                self.hook_engine.find_matching_hooks("post_tool_use", hook_ctx)
+            )) as phase:
+                await self.hook_engine.run_hooks("post_tool_use", hook_ctx)
 
         self._snapshot_for_recovery(tc, result)
 
@@ -888,7 +901,10 @@ class Agent:
                 tool_args=tc.arguments,
                 file_path=self._infer_file_path(tc.arguments),
             )
-            rejection = await self.hook_engine.run_pre_tool_hooks(hook_ctx)
+            with tool_phase("hook.pre_tool_use", enabled=bool(
+                self.hook_engine.find_matching_hooks("pre_tool_use", hook_ctx)
+            )) as phase:
+                rejection = await self.hook_engine.run_pre_tool_hooks(hook_ctx)
             if rejection is not None:
                 result = ToolResult(output=f"Hook rejected: {rejection.reason}", is_error=True)
                 yield result, time.monotonic() - start
@@ -896,7 +912,10 @@ class Agent:
 
         # 权限检查
         if self.permission_checker:
-            decision = self.permission_checker.check(tool, tc.arguments)
+            with tool_phase("permission.check") as phase:
+                decision = self.permission_checker.check(tool, tc.arguments)
+                update(phase, output={"decision": decision.effect})
+            record_permission(decision=decision.effect)
 
             if decision.effect == "deny":
                 result = ToolResult(
@@ -912,12 +931,15 @@ class Agent:
                 future: asyncio.Future[PermissionResponse] = loop.create_future()
                 desc = self._build_permission_description(tc)
                 # 向调用方 yield 权限请求事件，由调用方处理
-                yield PermissionRequest(
-                    tool_name=tc.tool_name,
-                    description=desc,
-                    future=future,
-                )
-                response = await future
+                with tool_phase("permission.wait") as phase:
+                    yield PermissionRequest(
+                        tool_name=tc.tool_name,
+                        description=desc,
+                        future=future,
+                    )
+                    response = await future
+                    record_permission(response=response)
+                    update(phase, output={"response": response.value})
 
                 if response == PermissionResponse.DENY:
                     result = ToolResult(
@@ -940,8 +962,12 @@ class Agent:
 
         # 执行工具
         try:
-            params = tool.params_model.model_validate(tc.arguments)
-            result = await tool.execute(params)
+            with tool_phase("tool.validate") as phase:
+                params = tool.params_model.model_validate(tc.arguments)
+            with tool_phase("tool.execute") as phase:
+                result = await tool.execute(params)
+                update(phase, output={"is_error": result.is_error},
+                       **({"level": "ERROR"} if result.is_error else {}))
         except ValidationError as e:
             result = ToolResult(
                 output=f"Parameter validation error: {e}", is_error=True
@@ -958,7 +984,10 @@ class Agent:
                 tool_args=tc.arguments,
                 file_path=self._infer_file_path(tc.arguments),
             )
-            await self.hook_engine.run_hooks("post_tool_use", hook_ctx)
+            with tool_phase("hook.post_tool_use", enabled=bool(
+                self.hook_engine.find_matching_hooks("post_tool_use", hook_ctx)
+            )) as phase:
+                await self.hook_engine.run_hooks("post_tool_use", hook_ctx)
 
         self._snapshot_for_recovery(tc, result)
 
@@ -1253,7 +1282,10 @@ class Agent:
                 tool_args=tc.arguments,
                 file_path=file_path,
             )
-            rejection = await self.hook_engine.run_pre_tool_hooks(hook_ctx)
+            with tool_phase("hook.pre_tool_use", enabled=bool(
+                self.hook_engine.find_matching_hooks("pre_tool_use", hook_ctx)
+            )) as phase:
+                rejection = await self.hook_engine.run_pre_tool_hooks(hook_ctx)
             if rejection is not None:
                 return ToolResult(
                     output=f"Hook rejected: {rejection.reason}",
@@ -1261,7 +1293,10 @@ class Agent:
                 )
 
         if self.permission_checker:
-            decision = self.permission_checker.check(tool, tc.arguments)
+            with tool_phase("permission.check") as phase:
+                decision = self.permission_checker.check(tool, tc.arguments)
+                update(phase, output={"decision": decision.effect})
+            record_permission(decision=decision.effect)
             if decision.effect == "deny":
                 return ToolResult(
                     output=f"Permission denied: {decision.reason}",
@@ -1277,8 +1312,12 @@ class Agent:
                     )
 
         try:
-            params = tool.params_model.model_validate(tc.arguments)
-            result = await tool.execute(params)
+            with tool_phase("tool.validate") as phase:
+                params = tool.params_model.model_validate(tc.arguments)
+            with tool_phase("tool.execute") as phase:
+                result = await tool.execute(params)
+                update(phase, output={"is_error": result.is_error},
+                       **({"level": "ERROR"} if result.is_error else {}))
         except ValidationError as e:
             result = ToolResult(
                 output=f"Parameter validation error: {e}", is_error=True
@@ -1296,7 +1335,10 @@ class Agent:
                 tool_args=tc.arguments,
                 file_path=file_path,
             )
-            await self.hook_engine.run_hooks("post_tool_use", hook_ctx)
+            with tool_phase("hook.post_tool_use", enabled=bool(
+                self.hook_engine.find_matching_hooks("post_tool_use", hook_ctx)
+            )) as phase:
+                await self.hook_engine.run_hooks("post_tool_use", hook_ctx)
 
         return result
 

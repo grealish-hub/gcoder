@@ -355,3 +355,22 @@ uv run gcoder
 单次命令使用相同的环境变量：`uv run gcoder -p "你的任务"`。关闭追踪可执行 `unset GCODER_LANGFUSE_ENABLED`。密钥配置方式和连接验证见 `scripts/check_langfuse.py`；配置文件位于 Git 忽略的 `.gcoder/` 目录。
 
 启用后，轨迹记录 Agent 任务、模型请求以及工具参数和结果，包括项目上下文、文件内容和命令输出。请仅在信任的 Langfuse 实例中使用。终端交互和远程模式使用各自的 session ID 关联 Langfuse Sessions。tmux/iTerm2 队友的首次任务和通过邮箱发送的后续任务会关联发送方的轨迹。同一轮合并多条邮箱消息时，使用最后一条带有效追踪信息的消息作为父节点。跨进程接入要求主 Agent 工作目录下存在 `.gcoder/langfuse.env`，并且队友进程能够访问该文件。
+
+工具节点支持阶段子节点与 Metadata 耗时汇总。展开 `tool.Bash` 等节点，可以看到实际经过的 `permission.check`、`permission.wait`、`tool.validate` 和 `tool.execute`。匹配到工具 Hook 时，还会记录 `hook.pre_tool_use` 与 `hook.post_tool_use`。交互串行、并行及非交互工具入口均有覆盖。
+
+在工具父节点的 Run Fields → Metadata 中，可以查看以下字段，时间单位均为秒。
+
+| 字段 | 含义 |
+| --- | --- |
+| `elapsed_seconds` | 工具处理总时间，包含审批等待 |
+| `permission_check_seconds` | 权限规则检查时间 |
+| `approval_wait_seconds` | 发出审批事件到获得响应的时间，包含 UI 处理和调度 |
+| `validation_seconds` | 参数校验时间 |
+| `execution_seconds` | 工具 execute 方法时间，Bash 包含进程启动、命令运行及输出处理 |
+| `pre_hook_seconds` / `post_hook_seconds` | 等待前置和后置 Hook 分发执行的时间 |
+| `other_seconds` | 总时间扣除已测阶段的剩余时间 |
+| `approval_required` | 权限检查是否要求审批 |
+| `permission_decision` | 权限检查结果 |
+| `approval_result` | 实际收到的审批响应 |
+
+未发生的阶段没有对应子节点和耗时字段。拒绝或取消审批时不会创建工具执行节点。后台异步 Hook 的运行时间不会全部包含在 Hook 分发阶段内。父节点 Metadata 总时间与 Langfuse 的节点起止时间可能存在少量计时边界差异。已有历史 Trace 无法补算分项耗时。

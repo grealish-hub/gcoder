@@ -72,7 +72,7 @@ async def test_trace_records_model_tool_error_and_parent(monkeypatch):
     assert len(models) == 2
     assert all(span.parent is root for span in models + [tool])
     assert any(update.get('level') == 'ERROR' for update in tool.updates)
-    assert any(update.get('usage_details') == {'input': 2, 'output': 3} for update in models[0].updates)
+    assert any(update.get('usage_details') == {'input': 2, 'input_cached_tokens': 0, 'output': 3} for update in models[0].updates)
 
 
 def test_teammate_command_carries_trace_without_secrets(tmp_path, monkeypatch):
@@ -229,3 +229,106 @@ async def test_worker_reads_id_inbox_with_display_name(tmp_path):
             await handle.task
         except asyncio.CancelledError:
             pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ["allow", "deny"])
+async def test_approval_phase_includes_yield_wait(monkeypatch, answer):
+    import asyncio
+    import time
+    from gcoder.agent import PermissionRequest, PermissionResponse
+    from gcoder.permissions import Decision, PermissionMode
+
+    class Checker:
+        mode = PermissionMode.DEFAULT
+
+        def check(self, *args):
+            return Decision("ask", "test")
+
+    recorder = Recorder()
+    monkeypatch.setattr(observability, "client", lambda: recorder)
+    agent = Agent(FakeModel(), create_default_registry(), "anthropic",
+                  permission_checker=Checker())
+    tc = ToolCallComplete("test", "Bash", {"command": "printf trace-test"})
+    started = time.monotonic()
+    async for event in agent._execute_tool(tc):
+        if isinstance(event, PermissionRequest):
+            await asyncio.sleep(0.06)
+            event.future.set_result(PermissionResponse.ALLOW if answer == "allow"
+                                    else PermissionResponse.DENY)
+    tool = recorder.spans[0]
+    children = [s for s in recorder.spans if s.parent is tool]
+    assert any(s.name == "permission.wait" for s in children)
+    summary = tool.updates[-1]["metadata"]
+    assert summary["approval_required"] is True
+    assert summary["approval_wait_seconds"] >= 0.05
+    assert summary["elapsed_seconds"] <= time.monotonic() - started
+    assert summary["approval_result"] == answer
+    assert any(s.name == "tool.execute" for s in children) == (answer == "allow")
+    if answer == "allow":
+        execution = next(s for s in children if s.name == "tool.execute")
+        assert not any(u.get("level") == "ERROR" for u in execution.updates)
+    assert observability._tool_timings.get() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["_execute_single_tool_direct", "_execute_tool_noninteractive"])
+async def test_execution_error_phase_and_summary(monkeypatch, method):
+    recorder = Recorder()
+    monkeypatch.setattr(observability, "client", lambda: recorder)
+    agent = Agent(FakeModel(), create_default_registry(), "anthropic")
+    await getattr(agent, method)(ToolCallComplete("id", "ReadFile", {"file_path": "/nonexistent/test"}))
+    tool = recorder.spans[0]
+    execution = next(s for s in recorder.spans if s.name == "tool.execute")
+    assert execution.parent is tool
+    assert any(u.get("level") == "ERROR" for u in execution.updates)
+    assert tool.updates[-1]["metadata"]["execution_seconds"] >= 0
+    assert not any(s.name.startswith("hook.") for s in recorder.spans)
+
+
+@pytest.mark.asyncio
+async def test_phase_summaries_are_isolated_between_concurrent_tools(monkeypatch):
+    import asyncio
+
+    # The timing state uses ContextVar, so overlapping tasks cannot share a dict.
+    monkeypatch.setattr(observability, "client", lambda: None)
+
+    @observability.tool_async
+    async def run(self, tc):
+        with observability.tool_phase("tool.execute"):
+            observability.record_permission(response=tc.tool_id)
+            await asyncio.sleep(0.01)
+            assert observability._tool_timings.get()["approval_result"] == tc.tool_id
+        return type("Result", (), {"output": "", "is_error": False})()
+
+    await asyncio.gather(*(run(None, ToolCallComplete(str(i), "Test", {})) for i in range(4)))
+    assert observability._tool_timings.get() is None
+
+
+@pytest.mark.asyncio
+async def test_cancelled_approval_closes_phase_and_restores_context(monkeypatch):
+    import asyncio
+    from gcoder.agent import PermissionRequest
+    from gcoder.permissions import Decision, PermissionMode
+
+    class Checker:
+        mode = PermissionMode.DEFAULT
+
+        def check(self, *args):
+            return Decision("ask", "test")
+
+    recorder = Recorder()
+    monkeypatch.setattr(observability, "client", lambda: recorder)
+    agent = Agent(FakeModel(), create_default_registry(), "anthropic", permission_checker=Checker())
+
+    async def consume():
+        async for item in agent._execute_tool(ToolCallComplete("id", "Bash", {"command": "true"})):
+            if isinstance(item, PermissionRequest):
+                item.future.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await consume()
+    assert recorder.active is None
+    assert observability._tool_timings.get() is None
+    assert any(u.get("metadata", {}).get("approval_wait_seconds", -1) >= 0
+               for u in recorder.spans[0].updates)

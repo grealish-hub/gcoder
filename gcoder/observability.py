@@ -1,6 +1,7 @@
 """Optional Langfuse tracing for GCoder's execution paths."""
 from __future__ import annotations
 
+import time
 import logging
 import re
 from contextvars import ContextVar
@@ -183,10 +184,70 @@ def task_async(fn):
     return wrapped
 
 
+
+_tool_timings = ContextVar("gcoder_tool_timings", default=None)
+
+
+@contextmanager
+def tool_timing(span):
+    """Keep each concurrent tool's summary isolated, including early exits."""
+    timings = {"approval_required": False}
+    token = _tool_timings.set(timings)
+    started = time.monotonic()
+    try:
+        yield
+    finally:
+        total = time.monotonic() - started
+        measured = sum(v for k, v in timings.items() if k.endswith("_seconds"))
+        update(span, metadata={**timings, "elapsed_seconds": total,
+                               "other_seconds": max(0.0, total - measured)})
+        _tool_timings.reset(token)
+
+
+@contextmanager
+def tool_phase(name, *, enabled=True):
+    """Record a sequential phase and add its duration to the enclosing tool."""
+    if not enabled:
+        yield None
+        return
+    timings = _tool_timings.get()
+    key = {
+        "permission.check": "permission_check_seconds",
+        "permission.wait": "approval_wait_seconds",
+        "tool.validate": "validation_seconds",
+        "tool.execute": "execution_seconds",
+        "hook.pre_tool_use": "pre_hook_seconds",
+        "hook.post_tool_use": "post_hook_seconds",
+    }[name]
+    if timings is not None and name == "permission.wait":
+        timings["approval_required"] = True
+    started = time.monotonic()
+    with observation(name, "span") as span:
+        try:
+            yield span
+        finally:
+            elapsed = time.monotonic() - started
+            if timings is not None:
+                timings[key] = timings.get(key, 0.0) + elapsed
+            update(span, metadata={"elapsed_seconds": elapsed})
+
+
+def record_permission(decision=None, response=None):
+    timings = _tool_timings.get()
+    fields = {}
+    if decision is not None:
+        fields["permission_decision"] = decision
+        fields["approval_required"] = decision == "ask"
+    if response is not None:
+        fields["approval_result"] = getattr(response, "value", response)
+    if timings is not None:
+        timings.update(fields)
+
+
 def tool_async(fn):
     @wraps(fn)
     async def wrapped(self, tc):
-        with observation('tool.' + tc.tool_name, 'tool', input=tc.arguments, metadata={'tool_id': tc.tool_id}) as span:
+        with observation('tool.' + tc.tool_name, 'tool', input=tc.arguments, metadata={'tool_id': tc.tool_id}) as span, tool_timing(span):
             result = await fn(self, tc)
             value = getattr(result, 'result', result)
             update(span, output={'output': value.output, 'is_error': value.is_error}, **({'level': 'ERROR'} if value.is_error else {}))
@@ -197,7 +258,7 @@ def tool_async(fn):
 def tool_stream(fn):
     @wraps(fn)
     async def wrapped(self, tc):
-        with observation('tool.' + tc.tool_name, 'tool', input=tc.arguments, metadata={'tool_id': tc.tool_id}) as span:
+        with observation('tool.' + tc.tool_name, 'tool', input=tc.arguments, metadata={'tool_id': tc.tool_id}) as span, tool_timing(span):
             async for item in fn(self, tc):
                 if isinstance(item, tuple):
                     result, elapsed = item
