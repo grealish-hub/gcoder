@@ -4,6 +4,7 @@ import asyncio
 import logging
 from typing import TYPE_CHECKING, Any
 
+from gcoder.observability import apply_message_trace, current_trace_context, isolated_worker_context
 from gcoder.teams import protocol
 from gcoder.teams.mailbox import Mailbox, MailboxMessage, create_message
 from gcoder.teams.progress import TeammateProgress, random_verb
@@ -38,21 +39,21 @@ def _create_idle_notification(member_name: str, reason: str) -> MailboxMessage:
     )
 
 
-def _inject_pending_messages(mailbox: Mailbox, member_name: str) -> str:
+def _inject_pending_messages(mailbox: Mailbox, member_name: str) -> tuple[str, list[MailboxMessage]]:
     """读取 teammate 邮箱中的未读消息，拼成 system-reminder 字符串。"""
     msgs = mailbox.consume(member_name)
     if not msgs:
-        return ""
+        return "", []
     parts = ["You have new messages:\n"]
     for m in msgs:
         parts.append(f"From {m.from_agent}: {m.text}\n")
-    return "\n".join(parts)
+    return "\n".join(parts), msgs
 
 
 async def _wait_for_next_prompt_or_shutdown(
     mailbox: Mailbox,
     member_name: str,
-) -> tuple[str, MailboxMessage | None]:
+) -> tuple[str, MailboxMessage | None, list[MailboxMessage]]:
     """阻塞轮询邮箱，等到有新消息后返回 (prompt, shutdown_msg)。
 
     收到关闭请求时返回那条消息本身而不是布尔值，调用方要拿它的 request_id 做应答。
@@ -74,7 +75,7 @@ async def _wait_for_next_prompt_or_shutdown(
                 keep.append(m)
 
         if shutdown is not None:
-            return "", shutdown
+            return "", shutdown, []
 
         # 把剩余消息拼成下一轮的 user prompt
         if not keep:
@@ -82,7 +83,7 @@ async def _wait_for_next_prompt_or_shutdown(
         parts = ["You have new messages from your team:\n"]
         for m in keep:
             parts.append(f"From {m.from_agent}: {m.text}\n")
-        return "\n".join(parts), None
+        return "\n".join(parts), None, keep
 
 
 def _plan_mode_active(agent: Any) -> bool:
@@ -105,6 +106,7 @@ async def _run_plan_approval(
     member_name: str,
     agent: Any,
     progress: TeammateProgress,
+    inbox_key: str = "",
 ) -> str:
     """把计划发给 lead，阻塞等待批复，返回下一轮该喂给模型的 prompt。
 
@@ -118,10 +120,11 @@ async def _run_plan_approval(
 
     while True:
         await asyncio.sleep(IDLE_POLL_INTERVAL)
-        for m in mailbox.consume(member_name):
+        for m in mailbox.consume(inbox_key or member_name):
             # 只认对应这次请求的批复，别的消息留到下一轮再处理
             if (m.type == protocol.PLAN_APPROVAL_RESPONSE
                     and protocol.request_id_of(m) == req_id):
+                apply_message_trace(agent, [m])
                 if protocol.approved(m):
                     # 批准后切回正常权限，队友可以改文件了
                     from gcoder.permissions.modes import PermissionMode
@@ -176,7 +179,10 @@ def spawn_inprocess_teammate(
     team_name: str = "",
     mailbox: Mailbox | None = None,
     lead_key: str = LEAD_NAME,
+    inbox_key: str = "",
 ) -> InProcessTeammateHandle:
+
+    inbox_key = inbox_key or name
 
     # Create progress tracker and attach to member if provided
     progress = TeammateProgress(
@@ -206,6 +212,8 @@ def spawn_inprocess_teammate(
                 with progress._lock:
                     progress.last_message = text
 
+    launch_context = current_trace_context()
+
     async def _run() -> str:
         """teammate 主循环。
 
@@ -221,22 +229,22 @@ def spawn_inprocess_teammate(
 
             next_prompt = prompt
             idle_reason = "available"
+            if not getattr(agent, "_langfuse_parent_context", None):
+                agent._langfuse_parent_context = launch_context
 
             while True:
                 # 注入本轮开始前邮箱里堆积的消息
                 if mailbox is not None:
-                    reminder = _inject_pending_messages(mailbox, name)
+                    reminder, pending = _inject_pending_messages(mailbox, inbox_key)
                     if reminder:
                         conv.add_system_reminder(reminder)
+                        if any(m.trace_context for m in pending):
+                            apply_message_trace(agent, pending)
 
                 # 执行一个完整的 agent turn
-                if next_prompt:
+                with isolated_worker_context():
                     result = await agent.run_to_completion(
-                        next_prompt, conv, event_callback=_on_event,
-                    )
-                else:
-                    result = await agent.run_to_completion(
-                        "", conv, event_callback=_on_event,
+                        next_prompt or "", conv, event_callback=_on_event,
                     )
                 next_prompt = ""
 
@@ -257,7 +265,7 @@ def spawn_inprocess_teammate(
                 # 发一条 "available" 会让 lead 误以为可以塞新任务过来。
                 if _plan_mode_active(agent):
                     next_prompt = await _run_plan_approval(
-                        mailbox, lead_key, name, agent, progress,
+                        mailbox, lead_key, name, agent, progress, inbox_key,
                     )
                     continue
 
@@ -271,8 +279,8 @@ def spawn_inprocess_teammate(
                 idle_reason = "available"
 
                 # 轮询等待 lead 下发新任务或 shutdown 指令
-                new_prompt, shutdown = await _wait_for_next_prompt_or_shutdown(
-                    mailbox, name,
+                new_prompt, shutdown, messages = await _wait_for_next_prompt_or_shutdown(
+                    mailbox, inbox_key,
                 )
                 if shutdown is not None:
                     # 收工前先给 lead 一个明确答复，让它知道可以回收窗格了。
@@ -285,6 +293,7 @@ def spawn_inprocess_teammate(
                     progress.status = "completed"
                     return result
 
+                apply_message_trace(agent, messages)
                 next_prompt = new_prompt
 
         except asyncio.CancelledError:

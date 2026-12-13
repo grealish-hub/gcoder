@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field
@@ -235,6 +236,7 @@ class AgentTool(Tool):
             instructions_content=definition.system_prompt,
             hook_engine=self._parent_agent.hook_engine,
         )
+        sub_agent.session_id = self._parent_agent.session_id
         sub_agent.parent_id = self._parent_agent.agent_id
         sub_agent.trace_id = self._parent_agent.trace_id or self._parent_agent.agent_id
 
@@ -435,6 +437,7 @@ class AgentTool(Tool):
             instructions_content=instructions,
             hook_engine=self._parent_agent.hook_engine,
         )
+        sub_agent.session_id = self._parent_agent.session_id
         sub_agent.parent_id = self._parent_agent.agent_id
         sub_agent.trace_id = self._parent_agent.trace_id or self._parent_agent.agent_id
         sub_agent.agent_id = agent_id
@@ -488,23 +491,44 @@ class AgentTool(Tool):
     ) -> ToolResult:
         from gcoder.teams.models import BackendType
         from gcoder.teams.spawn import build_teammate_cli
+        team_name = team.name
 
-        # 外部进程通过邮箱领取初始任务：spawn 前先把任务投进队友邮箱（按队友名字为键），
+        # 外部进程通过邮箱领取初始任务：收件箱使用队友 agent_id，与后续消息一致。
         # 新进程启动后第一次空闲轮询就能看到工作。
         mailbox = self._team_manager.get_mailbox(team_name)
         if mailbox is not None and p.prompt:
             from gcoder.teams.mailbox import create_message
             from gcoder.teams.spawn_inprocess import LEAD_NAME
+            from gcoder.observability import message_trace_context
             mailbox.write(
-                teammate_name,
+                agent_id,
                 create_message(
                     from_agent=LEAD_NAME,
                     text=p.prompt,
+                    trace_context=message_trace_context(),
                 ),
             )
 
         # 构造把本 gcoder 拉起为队友 worker 模式的命令，cd 到该队友的 worktree
         cli_command = build_teammate_cli(team_name, teammate_name, wt.path)
+        
+        # tmux/iTerm workers do not necessarily inherit the lead process environment.
+        # Only identifiers and a local credentials file path go into the command.
+        from gcoder.observability import current_trace_context
+        from shlex import quote as shell_quote
+        trace_context = current_trace_context()
+        env_path = Path(self._parent_agent.work_dir).resolve() / ".gcoder" / "langfuse.env"
+        if trace_context and env_path.is_file():
+            settings = {
+                "GCODER_LANGFUSE_ENABLED": "true",
+                "GCODER_LANGFUSE_ENV_FILE": str(env_path),
+                "GCODER_LANGFUSE_TRACE_ID": trace_context["trace_id"],
+                "GCODER_LANGFUSE_PARENT_SPAN_ID": trace_context["parent_span_id"],
+                "GCODER_LANGFUSE_SESSION_ID": self._parent_agent.session_id,
+            }
+            prefix = " ".join(f"{key}={shell_quote(value)}" for key, value in settings.items())
+            # Assignments apply to the worker process after cd, not to the tmux server.
+            cli_command = cli_command.replace(" && ", " && env " + prefix + " ", 1)
 
         try:
             if backend == BackendType.TMUX:
@@ -646,6 +670,7 @@ class AgentTool(Tool):
             instructions_content=definition.system_prompt,
             hook_engine=self._parent_agent.hook_engine,
         )
+        sub_agent.session_id = self._parent_agent.session_id
         sub_agent.parent_id = self._parent_agent.agent_id
         sub_agent.trace_id = self._parent_agent.trace_id or self._parent_agent.agent_id
 

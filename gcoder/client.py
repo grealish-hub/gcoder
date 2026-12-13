@@ -11,6 +11,7 @@ from typing import Any, AsyncIterator
 from anthropic import AsyncAnthropic
 from openai import AsyncOpenAI
 
+from gcoder.observability import model_stream
 from gcoder.config import ProviderConfig
 from gcoder.conversation import ConversationManager
 from gcoder.conversation_pairing import ensure_tool_pairing
@@ -163,6 +164,7 @@ class AnthropicClient(LLMClient):
         except Exception:
             return None
 
+    @model_stream
     async def stream(
         self,
         conversation: ConversationManager,
@@ -350,6 +352,7 @@ class OpenAIClient(LLMClient):
     def set_max_output_tokens(self, tokens: int) -> None:
         self.max_output_tokens = tokens
 
+    @model_stream
     async def stream(
         self,
         conversation: ConversationManager,
@@ -510,6 +513,7 @@ class OpenAICompatClient(LLMClient):
             })
         return converted
 
+    @model_stream
     async def stream(
         self,
         conversation: ConversationManager,

@@ -330,7 +330,6 @@ async def _run_prompt(config, permission_mode, hook_engine, prompt: str, output_
                 })
             else:
                 print(text_buf, end="", flush=True)
-            break
 
         elif isinstance(event, ErrorEvent):
             if is_json:
@@ -412,6 +411,7 @@ async def _build_teammate_registry(
     team_name: str,
     agent_name: str,
     mcp_servers: list,
+    agent_id: str = "",
 ):
     """组装队友工具集。
 
@@ -456,7 +456,7 @@ async def _build_teammate_registry(
     registry.register(SendMessageTool(
         team_manager=team_manager,
         team_name=team_name,
-        from_agent_id=agent_name,
+        from_agent_id=agent_id or agent_name,
         from_agent_name=agent_name,
     ))
     registry.register(TaskCreateTool(team_manager, team_name, agent_name))
@@ -498,6 +498,18 @@ async def _run_teammate(team_name: str, agent_name: str) -> None:
     from gcoder.teams.registry import AgentNameRegistry
     from gcoder.teams.spawn_inprocess import LEAD_NAME, spawn_inprocess_teammate
 
+    # The lead passes a path and trace IDs, never credentials in process arguments.
+    env_file = os.environ.get("GCODER_LANGFUSE_ENV_FILE")
+    if env_file:
+        from dotenv import dotenv_values
+        try:
+            values = dotenv_values(env_file, interpolate=False)
+            for key in ("LANGFUSE_BASE_URL", "LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY"):
+                if values.get(key):
+                    os.environ[key] = values[key]
+        except OSError:
+            logging.getLogger(__name__).warning("Cannot read teammate Langfuse configuration")
+
     # worker 无 TUI，日志走 stderr，供 tmux/iTerm2 窗格直接显示
     logging.basicConfig(level=logging.INFO, stream=sys.stderr, force=True)
 
@@ -532,9 +544,11 @@ async def _run_teammate(team_name: str, agent_name: str) -> None:
         print(f"Mailbox for team '{team_name}' not found", file=sys.stderr)
         sys.exit(1)
 
-    # 名字解析表：登记自己和 lead，便于 SendMessage 按名字投递
+    # 名字解析表：将队友名映射到其稳定 ID，确保收件箱和后续消息一致。
     name_registry = AgentNameRegistry.instance()
-    name_registry.register(agent_name, agent_name)
+    member = team.get_member(agent_name)
+    member_id = member.agent_id if member else agent_name
+    name_registry.register(agent_name, member_id)
     name_registry.register(LEAD_NAME, team.lead_agent_id)
 
     registry = await _build_teammate_registry(
@@ -544,6 +558,7 @@ async def _run_teammate(team_name: str, agent_name: str) -> None:
         team_name=team_name,
         agent_name=agent_name,
         mcp_servers=config.mcp_servers,
+        agent_id=member_id,
     )
 
     checker = PermissionChecker(
@@ -563,6 +578,17 @@ async def _run_teammate(team_name: str, agent_name: str) -> None:
         instructions_content=load_instructions(work_dir),
     )
 
+    agent.agent_id = member_id
+    agent.team_name = team_name
+
+    # Use the launch context only for the first task; later tasks are independent.
+    import re
+    trace_id = os.environ.pop("GCODER_LANGFUSE_TRACE_ID", "")
+    parent_span_id = os.environ.pop("GCODER_LANGFUSE_PARENT_SPAN_ID", "")
+    agent.session_id = os.environ.pop("GCODER_LANGFUSE_SESSION_ID", "")
+    if re.fullmatch(r"[0-9a-f]{32}", trace_id) and re.fullmatch(r"[0-9a-f]{16}", parent_span_id):
+        agent._langfuse_parent_context = {"trace_id": trace_id, "parent_span_id": parent_span_id}
+
     # 不传初始 prompt：lead 已把首个任务写进邮箱，主循环首次轮询即可取到，
     # 避免重复注入一条 user 消息。
     print(f"[teammate {team_name}/{agent_name}] booted, awaiting tasks", file=sys.stderr)
@@ -574,6 +600,7 @@ async def _run_teammate(team_name: str, agent_name: str) -> None:
         mailbox=mailbox,
         # 外部 worker 把 idle 通知写到 lead 实际读取的键，保证回传对得上
         lead_key=team.lead_agent_id,
+        inbox_key=member_id,
     )
     try:
         await handle.task
