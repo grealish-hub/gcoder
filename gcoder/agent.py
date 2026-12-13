@@ -11,6 +11,7 @@ from typing import Any, AsyncIterator, Callable
 
 from pydantic import ValidationError
 
+from gcoder.observability import task_stream, task_async, tool_async, tool_stream
 from gcoder.client import LLMClient
 from gcoder.context import (
     MAX_OUTPUT_CHARS,
@@ -418,6 +419,7 @@ class Agent:
             for n in self.hook_engine.drain_notifications()
         ]
 
+    @task_stream
     async def run(self, conversation: ConversationManager) -> AsyncIterator[AgentEvent]:
         '''agent 主循环入口'''
         self._current_conversation = conversation # 对话上下文
@@ -768,6 +770,7 @@ class Agent:
         """为 HITL 权限确认生成人类可读的操作描述。"""
         return PermissionChecker.describe_tool_action(tc.tool_name, tc.arguments)
 
+    @tool_async
     async def _execute_single_tool_direct(
         self, tc: ToolCallComplete
     ) -> _ToolExecResult:
@@ -852,6 +855,7 @@ class Agent:
         tasks = [self._execute_single_tool_direct(tc) for tc in calls]
         return list(await asyncio.gather(*tasks))
 
+    @tool_stream
     async def _execute_tool(
         self, tc: ToolCallComplete
     ) -> AsyncIterator[tuple[ToolResult, float] | PermissionRequest]:
@@ -1049,6 +1053,7 @@ class Agent:
             )
         return ErrorEvent(message=result or "压缩失败：对话历史为空或未达到压缩条件")
 
+    @task_async
     async def run_to_completion(
         self, task: str, conversation: ConversationManager | None = None,
         event_callback: Callable[[dict[str, Any]], None] | None = None,
@@ -1222,6 +1227,7 @@ class Agent:
 
         return last_text
 
+    @tool_async
     async def _execute_tool_noninteractive(
         self, tc: ToolCallComplete
     ) -> ToolResult:

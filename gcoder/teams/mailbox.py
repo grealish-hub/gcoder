@@ -29,6 +29,7 @@ class MailboxMessage:
     type: str = "text"
     request_id: str = ""
     approve: bool | None = None
+    trace_context: dict[str, str] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
@@ -44,6 +45,8 @@ class MailboxMessage:
             d["requestId"] = self.request_id
         if self.approve is not None:
             d["approve"] = self.approve
+        if self.trace_context:
+            d["traceContext"] = self.trace_context
         return d
 
     @classmethod
@@ -56,6 +59,7 @@ class MailboxMessage:
             type=data.get("type", "text"),
             request_id=data.get("requestId", ""),
             approve=data.get("approve"),
+            trace_context=data.get("traceContext"),
         )
 
 
@@ -209,6 +213,7 @@ def create_message(
     message_type: str = "text",
     request_id: str = "",
     approve: bool | None = None,
+    trace_context: dict[str, str] | None = None,
 ) -> MailboxMessage:
     return MailboxMessage(
         from_agent=from_agent,
@@ -217,4 +222,5 @@ def create_message(
         type=message_type,
         request_id=request_id,
         approve=approve,
+        trace_context=trace_context,
     )

@@ -97,12 +97,15 @@ class SendMessageTool(Tool):
             # 带上文本前缀，旧版本拉起的窗格队友也能认出来
             content = f"{protocol.SHUTDOWN_PREFIX} {p.content}"
 
+        from gcoder.observability import message_trace_context
+
         msg = create_message(
             from_agent=sender,
             text=content,
             message_type=p.type,
             request_id=request_id,
             approve=p.approve,
+            trace_context=message_trace_context(),
         )
 
         registry = AgentNameRegistry.instance()

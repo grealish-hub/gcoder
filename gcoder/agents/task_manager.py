@@ -60,6 +60,8 @@ class TaskManager:
         )
         self._tasks[task_id] = bg
 
+        from gcoder.observability import current_trace_context
+        agent._langfuse_parent_context = current_trace_context()
         async_task = asyncio.create_task(
             self._run_background(task_id, fork_conversation)
         )
@@ -76,10 +78,12 @@ class TaskManager:
             return
 
         try:
-            if fork_conversation is not None:
-                result = await bg.agent.run_to_completion("", fork_conversation)
-            else:
-                result = await bg.agent.run_to_completion(bg.task)
+            from gcoder.observability import apply_message_trace, isolated_worker_context
+            with isolated_worker_context():
+                if fork_conversation is not None:
+                    result = await bg.agent.run_to_completion("", fork_conversation)
+                else:
+                    result = await bg.agent.run_to_completion(bg.task)
             bg.result = result
             bg.status = "completed"
 
@@ -102,7 +106,9 @@ class TaskManager:
                         prompt = "\n\n".join(
                             f"[Message from {m.from_agent}] {m.text}" for m in msgs
                         )
-                        result = await bg.agent.run_to_completion(prompt)
+                        apply_message_trace(bg.agent, msgs)
+                        with isolated_worker_context():
+                            result = await bg.agent.run_to_completion(prompt)
                         bg.result = result
                         msg = create_message(
                             from_agent=bg.name,

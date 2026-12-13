@@ -339,3 +339,19 @@ MCP 用于接入外部工具服务。配置模型的同一个 YAML 文件可以�
 | `gcoder/memory/`、`gcoder/context/` | 会话记忆与上下文管理 |
 | `gcoder/skills/`、`gcoder/mcp/` | 扩展能力 |
 | `gcoder/agents/`、`gcoder/teams/`、`gcoder/worktree/` | 子 Agent、团队与工作树管理 |
+
+## Langfuse 追踪
+
+项目使用 Langfuse Python SDK v4，兼容当前本地 Langfuse v3。启动前在同一个终端加载项目密钥并开启追踪：
+
+```bash
+set -a
+source /home/ubuntu/gcoder/.gcoder/langfuse.env
+set +a
+export GCODER_LANGFUSE_ENABLED=true
+uv run gcoder
+```
+
+单次命令使用相同的环境变量：`uv run gcoder -p "你的任务"`。关闭追踪可执行 `unset GCODER_LANGFUSE_ENABLED`。密钥配置方式和连接验证见 `scripts/check_langfuse.py`；配置文件位于 Git 忽略的 `.gcoder/` 目录。
+
+启用后，轨迹记录 Agent 任务、模型请求以及工具参数和结果，包括项目上下文、文件内容和命令输出。请仅在信任的 Langfuse 实例中使用。终端交互和远程模式使用各自的 session ID 关联 Langfuse Sessions。tmux/iTerm2 队友的首次任务和通过邮箱发送的后续任务会关联发送方的轨迹。同一轮合并多条邮箱消息时，使用最后一条带有效追踪信息的消息作为父节点。跨进程接入要求主 Agent 工作目录下存在 `.gcoder/langfuse.env`，并且队友进程能够访问该文件。
