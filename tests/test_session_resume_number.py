@@ -1,6 +1,7 @@
 """Numbered session selection must survive rebuilding the command context."""
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -90,3 +91,73 @@ async def test_empty_list_clears_previous_candidates(tmp_path):
     await handle_session(context(app, "resume"))
     assert not app._resume_candidates
     assert "没有已保存" in output[-1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("age,expected", [
+    (timedelta(hours=23), False),
+    (timedelta(hours=24), False),
+    (timedelta(hours=24, microseconds=1), True),
+])
+async def test_resume_time_gap_reminder(tmp_path, monkeypatch, age, expected):
+    from gcoder.commands.handlers import session as session_handler
+
+    now = datetime(2026, 1, 2, 12, tzinfo=timezone.utc)
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz) if tz else now.replace(tzinfo=None)
+
+    monkeypatch.setattr(session_handler, "datetime", FixedDatetime)
+    app, _ = make_app(tmp_path)
+    session = app.session_manager.create()
+    session.append(Message(role="user", content="saved message"))
+    session.meta.last_active = now - age
+    session.meta.save(app.session_manager._sessions_dir / f"{session.session_id}.meta")
+    session_id = session.session_id
+    session.close()
+    jsonl = app.session_manager._sessions_dir / f"{session_id}.jsonl"
+    original = jsonl.read_text(encoding="utf-8")
+
+    try:
+        for _ in range(2):
+            await handle_session(context(app, f"resume {session_id}"))
+            history = app.conversation.history
+            assert history[0].content == "saved message"
+            assert len(history) == (2 if expected else 1)
+            if expected:
+                assert (now - age).isoformat() in history[-1].content
+                assert "重新读取相关文件" in history[-1].content
+                assert "<system-reminder>" in history[-1].content
+            assert len(app._render_restored_messages.await_args.args[0]) == 1
+            assert jsonl.read_text(encoding="utf-8") == original
+    finally:
+        if app.session:
+            app.session.close()
+
+
+@pytest.mark.asyncio
+async def test_resume_time_gap_accepts_naive_timestamp(tmp_path, monkeypatch):
+    from gcoder.commands.handlers import session as session_handler
+
+    now = datetime(2026, 1, 2, 12, tzinfo=timezone.utc)
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz) if tz else now.replace(tzinfo=None)
+
+    monkeypatch.setattr(session_handler, "datetime", FixedDatetime)
+    app, _ = make_app(tmp_path)
+    session = app.session_manager.create()
+    session.meta.last_active = (now - timedelta(days=2)).replace(tzinfo=None)
+    session.meta.save(app.session_manager._sessions_dir / f"{session.session_id}.meta")
+    session_id = session.session_id
+    session.close()
+    try:
+        await handle_session(context(app, f"resume {session_id}"))
+        assert "2025-12-31T12:00:00+00:00" in app.conversation.history[-1].content
+    finally:
+        if app.session:
+            app.session.close()

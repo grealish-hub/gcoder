@@ -1,5 +1,7 @@
 ﻿from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+
 from gcoder.commands.registry import Command, CommandContext, CommandType
 from gcoder.conversation import ConversationManager
 
@@ -83,6 +85,15 @@ async def handle_session(ctx: CommandContext) -> None:
         conv = ConversationManager()
         for msg in result.messages:
             conv.history.append(msg)
+        last_active = result.last_active
+        if last_active.tzinfo is None:
+            last_active = last_active.replace(tzinfo=timezone.utc)
+        last_active = last_active.astimezone(timezone.utc)
+        if datetime.now(timezone.utc) - last_active > timedelta(hours=24):
+            conv.add_system_reminder(
+                f"此会话上次活跃时间为 {last_active.isoformat()}。"
+                "期间项目文件可能已发生变化，请在执行相关任务前重新读取相关文件。"
+            )
         ctx.config["set_conversation"](conv)
         if ctx.agent:
             ctx.agent._loop_count = 0
