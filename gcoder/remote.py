@@ -25,6 +25,7 @@ from gcoder.agent import (
     ErrorEvent,
     HookEvent,
     LoopComplete,
+    MemoryNotification,
     PermissionRequest,
     PermissionResponse,
     RetryEvent,
@@ -531,6 +532,9 @@ class RemoteServer:
                             "waitMs": int(event.wait * 1000),
                         },
                     })
+
+                elif isinstance(event, MemoryNotification):
+                    await self._broadcast({"type": "system", "data": {"message": event.message}})
 
                 elif isinstance(event, HookEvent):
                     status = "ok" if event.success else "error"

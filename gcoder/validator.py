@@ -29,6 +29,8 @@ MODEL_CONTEXT_WINDOWS: list[tuple[str, int]] = [
     ("o4", 200_000),
     ("gpt-3.5", 16_385),
     ("claude", 200_000),
+    ("deepseek-flash", 1_000_000),
+    ("deepseek-v4-pro", 1_000_000),
 ]
 
 

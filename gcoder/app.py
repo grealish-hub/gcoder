@@ -21,6 +21,7 @@ from gcoder.agent import (
     ErrorEvent,
     HookEvent,
     LoopComplete,
+    MemoryNotification,
     PermissionRequest,
     PermissionResponse,
     RetryEvent,
@@ -1490,6 +1491,9 @@ class GCoderApp(App):
 
                 elif isinstance(event, UsageEvent):
                     pass  # token 展示已移除
+
+                elif isinstance(event, MemoryNotification):
+                    self._show_system_message(event.message)
 
                 elif isinstance(event, HookEvent):
                     status = "✓" if event.success else "✗"
