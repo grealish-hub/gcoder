@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 from dataclasses import dataclass
@@ -322,7 +323,9 @@ class MemoryManager:
         self._user_mem_dir = get_user_auto_mem_path()
         # 项目级：<projectRoot>/.gcoder/memory/ — project/reference 类型记忆
         self._mem_dir = get_auto_mem_path(abs_root)
-        self._last_extraction_msg_count = 0
+        self._extraction_conversation: ConversationManager | None = None
+        self._extraction_anchor: Message | None = None
+        self.notifications: list[str] = []
 
     @property
     def user_path(self) -> Path:
@@ -405,114 +408,130 @@ class MemoryManager:
         return "\n".join(entries)
 
     async def extract(
-        self,
-        client: Any,
-        conversation: ConversationManager,
-        protocol: str,
+        self, client: Any, conversation: ConversationManager, protocol: str,
     ) -> None:
-        """触发记忆提取。
+        """提取快照中的新消息；失败时保留游标以便下次重试。"""
+        from gcoder.memory.consolidation import acquire_memory_locks
+        from gcoder.tools.base import TextDelta
 
-        使用裸 LLM 调用 + 结构化输出解析，发送已有记忆 manifest 做去重。
-        """
-        from gcoder.tools.base import StreamEnd, TextDelta
-
-        recent = conversation.history[self._last_extraction_msg_count:]
+        history = conversation.history
+        start = 0
+        if self._extraction_conversation is conversation and self._extraction_anchor:
+            for i, message in enumerate(history):
+                if message is self._extraction_anchor:
+                    start = i + 1
+                    break
+        recent = list(history[start:])
         if not recent:
             return
-
-        conv_lines: list[str] = []
-        for msg in recent:
-            if msg.role == "user" and msg.content:
-                conv_lines.append(f"[user]: {msg.content}")
-            elif msg.role == "assistant" and msg.content:
-                conv_lines.append(f"[assistant]: {msg.content}")
+        conv_lines = [f"[{m.role}]: {m.content}" for m in recent
+                      if m.role in ("user", "assistant") and m.content]
         if not conv_lines:
             return
 
-        # 扫描已有记忆做去重
-        manifest = self._scan_existing_memories()
-        manifest_section = ""
-        if manifest:
-            manifest_section = (
-                f"\n\n## Existing memory files\n\n{manifest}\n\n"
-                "Check this list before creating — update an existing file rather than creating a duplicate."
-            )
-
-        prompt = (
-            f"Analyze the conversation below and extract memories worth saving.\n\n"
-            f"For each memory, output in this exact format:\n"
-            f"MEMORY_NAME: <kebab-case-name>\n"
-            f"MEMORY_TYPE: <user|feedback|project|reference>\n"
-            f"MEMORY_DESC: <one-line description>\n"
-            f"MEMORY_BODY: <content>\n"
-            f"---\n\n"
-            f"Types:\n"
-            f"- user/feedback → save to {self._user_mem_dir}\n"
-            f"- project/reference → save to {self._mem_dir}\n\n"
-            f"What NOT to save:\n"
-            f"- Code patterns derivable from reading the project\n"
-            f"- Git history, debugging solutions\n"
-            f"- Ephemeral task details\n\n"
-            f"If nothing is worth saving, output NONE.{manifest_section}\n\n"
-            f"Conversation:\n{''.join(conv_lines)}"
-        )
-
-        extract_conv = ConversationManager()
-        extract_conv.history = [Message(role="user", content=prompt)]
-
-        collected = ""
+        locks = acquire_memory_locks([self._user_mem_dir, self._mem_dir])
+        if locks is None:
+            return
         try:
-            async for event in client.stream(
-                extract_conv, system="You are a memory extraction assistant."
-            ):
+            existing: dict[tuple[str, str], str] = {}
+            sections = []
+            for scope, directory in (("user", self._user_mem_dir), ("project", self._mem_dir)):
+                if not directory:
+                    continue
+                d = Path(directory)
+                for path in sorted(d.glob("*.md")):
+                    if path.is_symlink() or not path.is_file():
+                        continue
+                    content = path.read_text(encoding="utf-8")
+                    sections.append(f"## {scope}/{path.name}\n{content}")
+                    if path.name != ENTRYPOINT_NAME:
+                        existing[(scope, path.name)] = content
+            prompt = (
+                "Analyze the conversation for durable memories. Return JSON only: "
+                '{"actions":[{"action":"create|update|delete", "scope":"user|project", '
+                '"filename":"name.md", "type":"user|feedback|project|reference", '
+                '"description":"one line", "body":"complete memory"}]}. '
+                'Return {"actions":[]} if nothing is worth saving. '
+                "Prefer updating existing memories to duplicates. Delete only when the conversation "
+                "explicitly establishes a memory is wrong, outdated, or should be removed. "
+                "user and feedback types belong to user scope; project and reference to project scope. "
+                "Do not save ephemeral task details or facts readily derivable from code.\n\n"
+                "Existing memory files and indexes:\n" + "\n\n".join(sections)
+                + "\n\nConversation:\n" + "\n".join(conv_lines)
+            )
+            extract_conv = ConversationManager()
+            extract_conv.history = [Message(role="user", content=prompt)]
+            collected = ""
+            async for event in client.stream(extract_conv, system="You are a memory extraction assistant."):
                 if isinstance(event, TextDelta):
                     collected += event.text
-                elif isinstance(event, StreamEnd):
-                    pass
+            data = json.loads(collected)
+            actions = data["actions"]
+            if not isinstance(actions, list):
+                raise ValueError("invalid memory actions")
+            prepared = []
+            seen = set()
+            for action in actions:
+                operation, scope = action["action"], action["scope"]
+                name = action["filename"]
+                if (operation not in {"create", "update", "delete"} or scope not in {"user", "project"}
+                    or not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*\.md", name)
+                    or name == ENTRYPOINT_NAME or (scope, name) in seen):
+                    raise ValueError("invalid memory target")
+                seen.add((scope, name))
+                directory = self._user_mem_dir if scope == "user" else self._mem_dir
+                if not directory:
+                    raise ValueError("memory directory unavailable")
+                path = Path(directory) / name
+                if path.is_symlink() or (operation == "create") == ((scope, name) in existing):
+                    raise ValueError("memory target changed or missing")
+                if operation != "delete":
+                    kind, desc, body = action["type"], action["description"], action["body"]
+                    if (kind not in VALID_TYPES or (kind in _USER_LEVEL_TYPES) != (scope == "user")
+                        or not isinstance(desc, str) or not desc.strip() or "\n" in desc
+                        or not isinstance(body, str) or not body.strip()):
+                        raise ValueError("invalid memory content")
+                    content = f"---\nname: {path.stem}\ndescription: {desc}\ntype: {kind}\n---\n\n{body}\n"
+                else:
+                    desc, content = "", ""
+                prepared.append((operation, path, desc, content))
+            # 记录原始文件以便写入中途失败时恢复，游标只在整个批次成功后推进。
+            targets = {path for _, path, _, _ in prepared}
+            targets.update(path.parent / ENTRYPOINT_NAME for _, path, _, _ in prepared)
+            backups = {path: path.read_bytes() if path.exists() else None for path in targets}
+            changes = []
+            try:
+                for operation, path, desc, content in prepared:
+                    index = path.parent / ENTRYPOINT_NAME
+                    if index.is_symlink():
+                        raise ValueError("symlinked memory index")
+                    old_index = index.read_text(encoding="utf-8") if index.exists() else ""
+                    lines = [line for line in old_index.splitlines()
+                             if not re.search(r"\]\(" + re.escape(path.name) + r"\)", line)]
+                    if operation == "delete":
+                        path.unlink()
+                    else:
+                        path.write_text(content, encoding="utf-8")
+                        lines.append(f"- [{path.stem}]({path.name}) — {desc}")
+                    index.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+                    changes.append(f"{operation}: {path}")
+            except Exception:
+                for path, content in backups.items():
+                    if content is None:
+                        path.unlink(missing_ok=True)
+                    else:
+                        path.write_bytes(content)
+                raise
+            if changes:
+                self.notifications.append("Memory saved: " + "; ".join(changes))
+            self._extraction_conversation = conversation
+            self._extraction_anchor = recent[-1]
         except Exception:
-            return
-
-        self._last_extraction_msg_count = len(conversation.history)
-
-        # 解析并写入记忆文件
-        if not collected or collected.strip() == "NONE" or "MEMORY_NAME:" not in collected:
-            return
-
-        blocks = [b for b in collected.split("---") if "MEMORY_NAME:" in b]
-        for block in blocks:
-            # 提取每个记忆 block 的四个字段
-            name = _extract_field(block, "MEMORY_NAME")
-            mtype = _extract_field(block, "MEMORY_TYPE") or "reference"
-            desc = _extract_field(block, "MEMORY_DESC")
-            body = _extract_field(block, "MEMORY_BODY")
-            if not name or not body:
-                continue
-            if mtype not in VALID_TYPES:
-                mtype = "reference"
-
-            # 路由到正确的目录
-            target_dir = self._user_mem_dir if mtype in _USER_LEVEL_TYPES else self._mem_dir
-            if not target_dir:
-                continue
-            ensure_memory_dir_exists(target_dir)
-
-            # 写入记忆文件
-            content = f"---\nname: {name}\ndescription: {desc}\nmetadata:\n  type: {mtype}\n---\n\n{body}\n"
-            file_path = Path(target_dir) / f"{name}.md"
-            try:
-                file_path.write_text(content, encoding="utf-8")
-            except OSError:
-                continue
-
-            # 更新 MEMORY.md 索引(去重检查)
-            idx_path = Path(target_dir) / ENTRYPOINT_NAME
-            idx_line = f"- [{name}]({name}.md) — {desc}\n"
-            try:
-                existing = idx_path.read_text(encoding="utf-8") if idx_path.exists() else ""
-                if f"{name}.md" not in existing:
-                    idx_path.write_text(existing + idx_line, encoding="utf-8") # 不是追加写入,因此需要手动拼接旧内容
-            except OSError:
-                pass
+            import logging
+            logging.getLogger(__name__).exception("Memory extraction failed")
+        finally:
+            for lock in reversed(locks):
+                lock.close()
 
     def clear(self) -> None:
         """清除两个目录下所有 .md 文件。"""

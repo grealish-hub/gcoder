@@ -13,6 +13,11 @@ import time
 from pathlib import Path
 from typing import Any
 
+from pydantic import BaseModel, Field
+from gcoder.tools.base import Tool, ToolResult
+from gcoder.tools.write_file import WriteFile
+from gcoder.tools.edit_file import EditFile
+
 from gcoder.memory.auto_memory import ENTRYPOINT_NAME, MAX_ENTRYPOINT_LINES
 from gcoder.memory.session import SessionManager
 
@@ -41,6 +46,7 @@ class MemoryConsolidator:
         self._min_hours = min_hours
         self._min_sessions = min_sessions
         self._last_scan_at = 0
+        self.notifications: list[str] = []
 
     async def maybe_run(
         self,
@@ -70,8 +76,8 @@ class MemoryConsolidator:
             return
 
         # 操作系统锁必须一直持有到后台任务结束。
-        lock = _try_acquire_lock(self._mem_dir)
-        if lock is None:
+        locks = acquire_memory_locks([self._mem_dir, self._user_mem_dir])
+        if locks is None:
             return
         try:
             # 获取锁之前的门控结果可能已过期，持锁后重新检查。
@@ -79,11 +85,13 @@ class MemoryConsolidator:
             hours_since = (time.time() * 1000 - last_at) / 3_600_000
             session_ids = _list_sessions_since(self._work_dir, last_at)
             if hours_since < self._min_hours or len(session_ids) < self._min_sessions:
-                lock.close()
+                for lock in reversed(locks):
+                    lock.close()
                 return
-            asyncio.ensure_future(self._run(client, conversation, protocol, session_ids, lock))
+            asyncio.ensure_future(self._run(client, conversation, protocol, session_ids, locks))
         except BaseException:
-            lock.close()
+            for lock in reversed(locks):
+                lock.close()
             raise
 
     async def _run(
@@ -94,14 +102,23 @@ class MemoryConsolidator:
         session_ids: list[str],
         lock: Any,
     ) -> None:
+        locks = lock if isinstance(lock, list) else [lock]
         try:
+            before = _memory_snapshot([self._mem_dir, self._user_mem_dir])
             await self._do_consolidation(client, conversation, protocol, session_ids)
+            _validate_indexes([self._mem_dir, self._user_mem_dir])
+            after = _memory_snapshot([self._mem_dir, self._user_mem_dir])
+            changes = [f"{'deleted' if path not in after else 'created' if path not in before else 'updated'}: {path}"
+                       for path in sorted(before.keys() | after.keys()) if before.get(path) != after.get(path)]
+            if changes:
+                self.notifications.append("Memory consolidated: " + "; ".join(changes))
             # 仅成功后更新时间门；guard 文件始终保留，避免锁定不同 inode。
             Path(_lock_path(self._mem_dir)).write_text(str(os.getpid()))
         except Exception:
             logger.exception("[consolidation] failed")
         finally:
-            lock.close()
+            for held_lock in reversed(locks):
+                held_lock.close()
 
     async def _do_consolidation(
         self,
@@ -110,11 +127,10 @@ class MemoryConsolidator:
         protocol: str,
         session_ids: list[str],
     ) -> None:
-        from gcoder.agent import Agent
+        from gcoder.agent import Agent, ErrorEvent, LoopComplete, ToolResultEvent
         from gcoder.conversation import ConversationManager
         from gcoder.permissions.checker import PermissionChecker
         from gcoder.tools import ToolRegistry
-        from gcoder.tools.bash import Bash
         from gcoder.tools.edit_file import EditFile
         from gcoder.tools.glob import Glob
         from gcoder.tools.grep import Grep
@@ -132,8 +148,11 @@ class MemoryConsolidator:
 
         # 构建子 Agent 的工具注册表
         registry = ToolRegistry()
-        for tool_cls in [ReadFile, WriteFile, EditFile, Glob, Grep, Bash]:
+        for tool_cls in [ReadFile, Glob, Grep]:
             registry.register(tool_cls())
+        allowed_dirs = [self._mem_dir, self._user_mem_dir]
+        for tool in (RestrictedWrite(allowed_dirs), RestrictedEdit(allowed_dirs), DeleteMemory(allowed_dirs)):
+            registry.register(tool)
 
         checker = PermissionChecker(
             detector=DangerousCommandDetector(),
@@ -154,8 +173,17 @@ class MemoryConsolidator:
             max_iterations=15,
         )
 
-        async for _event in sub_agent.run(conv):
-            pass  # drain
+        completed = False
+        failed = False
+        async for event in sub_agent.run(conv):
+            if isinstance(event, ErrorEvent):
+                failed = True
+            elif isinstance(event, ToolResultEvent) and event.is_error:
+                failed = True
+            elif isinstance(event, LoopComplete):
+                completed = True
+        if not completed or failed:
+            raise RuntimeError("memory consolidation did not complete successfully")
 
         logger.debug("[consolidation] completed")
 
@@ -212,6 +240,107 @@ def _try_acquire_lock(mem_dir: str):
     return lock
 
 
+def acquire_memory_locks(directories: list[str]):
+    """按固定顺序获取跨进程锁；不可用时释放已持有的锁。"""
+    locks = []
+    try:
+        for directory in sorted({str(Path(d).resolve()) for d in directories if d}):
+            lock = _try_acquire_lock(directory)
+            if lock is None:
+                for held in reversed(locks):
+                    held.close()
+                return None
+            locks.append(lock)
+        return locks
+    except BaseException:
+        for held in reversed(locks):
+            held.close()
+        raise
+
+
+def _memory_path(path: str, directories: list[str]) -> Path:
+    candidate = Path(path)
+    resolved = candidate.resolve()
+    if not any(resolved.parent == Path(d).resolve() for d in directories if d):
+        raise ValueError("memory path outside allowed directories")
+    if candidate.is_symlink() or resolved.suffix != ".md":
+        raise ValueError("invalid memory file")
+    return resolved
+
+
+class RestrictedWrite(WriteFile):
+    def __init__(self, directories):
+        super().__init__()
+        self.directories = directories
+
+    async def execute(self, params):
+        try:
+            params.file_path = str(_memory_path(params.file_path, self.directories))
+        except (ValueError, OSError) as exc:
+            return ToolResult(output=str(exc), is_error=True)
+        return await super().execute(params)
+
+
+class RestrictedEdit(EditFile):
+    def __init__(self, directories):
+        super().__init__()
+        self.directories = directories
+
+    async def execute(self, params):
+        try:
+            params.file_path = str(_memory_path(params.file_path, self.directories))
+        except (ValueError, OSError) as exc:
+            return ToolResult(output=str(exc), is_error=True)
+        return await super().execute(params)
+
+
+class DeleteParams(BaseModel):
+    file_path: str = Field(description="Memory file to delete")
+
+
+class DeleteMemory(Tool):
+    name = "DeleteMemory"
+    description = "Delete a superseded memory file inside a memory directory. Never delete MEMORY.md."
+    params_model = DeleteParams
+    category = "write"
+
+    def __init__(self, directories):
+        self.directories = directories
+
+    async def execute(self, params):
+        try:
+            path = _memory_path(params.file_path, self.directories)
+            if path.name == ENTRYPOINT_NAME:
+                raise ValueError("cannot delete memory index")
+            path.unlink()
+        except (ValueError, OSError) as exc:
+            return ToolResult(output=str(exc), is_error=True)
+        return ToolResult(output=f"Deleted {path}")
+
+
+def _memory_snapshot(directories: list[str]) -> dict[str, bytes]:
+    return {str(p): p.read_bytes() for d in directories if d for p in Path(d).glob("*.md")
+            if p.is_file() and not p.is_symlink()}
+
+
+def _validate_indexes(directories: list[str]) -> None:
+    import re
+    for directory in directories:
+        index = Path(directory) / ENTRYPOINT_NAME
+        if not index.exists():
+            continue
+        if index.is_symlink():
+            raise ValueError("symlinked memory index")
+        raw = index.read_bytes()
+        text = raw.decode("utf-8")
+        if len(raw) > 25000 or len(text.splitlines()) > MAX_ENTRYPOINT_LINES:
+            raise ValueError(f"memory index exceeds limits: {index}")
+        for target in re.findall(r"\]\(([^)]+\.md)\)", text):
+            path = _memory_path(str(index.parent / target), directories)
+            if path.parent != index.parent.resolve() or not path.is_file():
+                raise ValueError(f"invalid memory index reference: {target}")
+
+
 # ---------------------------------------------------------------------------
 # 会话列表
 # ---------------------------------------------------------------------------
@@ -257,7 +386,7 @@ def _build_consolidation_prompt(
         "",
         "## Phase 1 — Orient",
         "",
-        "- `ls` the memory directory to see what already exists",
+        "- Use Glob to list memory files in both directories",
         f"- Read `{ENTRYPOINT_NAME}` to understand the current index",
         "- Skim existing topic files so you improve them rather than creating duplicates",
         "",
@@ -266,7 +395,7 @@ def _build_consolidation_prompt(
         "Look for new information worth persisting:",
         "",
         "1. **Existing memories that drifted** — facts that contradict something you see in the codebase now",
-        "2. **Transcript search** — if you need specific context, grep the JSONL transcripts for narrow terms",
+        "2. **Transcript search** — use Grep on the JSONL transcripts for narrow terms",
         "",
         "Don't exhaustively read transcripts. Look only for things you already suspect matter.",
         "",
@@ -294,9 +423,8 @@ def _build_consolidation_prompt(
         "",
         "---",
         "",
-        "**Tool constraints for this run:** Bash is restricted to read-only commands "
-        "(`ls`, `find`, `grep`, `cat`, `stat`, `wc`, `head`, `tail`, and similar). "
-        "Anything that writes, redirects to a file, or modifies state will be denied.",
+        "Use ReadFile, Glob and Grep to inspect files. WriteFile, EditFile and DeleteMemory "
+        "are limited to memory directories. Delete superseded files with DeleteMemory.",
         "",
     ]
 

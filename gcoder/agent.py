@@ -123,6 +123,11 @@ class CompactNotification:
 
 
 @dataclass
+class MemoryNotification:
+    message: str
+
+
+@dataclass
 class HookEvent:
     """钩子事件"""
     hook_id: str
@@ -158,6 +163,7 @@ AgentEvent = (
     | PermissionRequest
     | CompactNotification
     | HookEvent
+    | MemoryNotification
 )
 
 
@@ -304,10 +310,13 @@ class Agent:
         # _pending_extraction: 提取期间又触发了新请求，标记需要尾随提取
         self._extracting = False
         self._pending_extraction = False
+        self._pending_extraction_conversation: ConversationManager | None = None
         self._consolidator: MemoryConsolidator | None = None
         if memory_manager is not None:
             from gcoder.memory.consolidation import MemoryConsolidator
             self._consolidator = MemoryConsolidator(work_dir)
+            self._consolidator._mem_dir = str(memory_manager.project_mem_dir)
+            self._consolidator._user_mem_dir = str(memory_manager.user_mem_dir)
         self.session_id: str = ""
         self.active_skills: dict[str, str] = {}
         self._skill_catalog: str = ""
@@ -423,6 +432,12 @@ class Agent:
     async def run(self, conversation: ConversationManager) -> AsyncIterator[AgentEvent]:
         '''agent 主循环入口'''
         self._current_conversation = conversation # 对话上下文
+        for source in (self.memory_manager, self._consolidator):
+            if source is not None:
+                while source.notifications:
+                    note = source.notifications.pop(0)
+                    conversation.add_system_reminder(note)
+                    yield MemoryNotification(message=note)
         env_context = build_environment_context(
             self.work_dir, self.active_skills, self._skill_catalog, self._agent_catalog
         )
@@ -1029,6 +1044,7 @@ class Agent:
         if self._extracting:
             log.debug("[extractMemories] extraction in progress — stashing for trailing run")
             self._pending_extraction = True
+            self._pending_extraction_conversation = conversation
             return
 
         self._extracting = True
@@ -1045,7 +1061,9 @@ class Agent:
                 self._pending_extraction = False
                 log.debug("[extractMemories] running trailing extraction for stashed context")
                 # 递归调用自身处理尾随请求
-                await self._extract_memories(conversation)
+                pending = self._pending_extraction_conversation or conversation
+                self._pending_extraction_conversation = None
+                await self._extract_memories(pending)
 
     async def manual_compact(
         self, conversation: ConversationManager
