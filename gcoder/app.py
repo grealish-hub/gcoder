@@ -659,12 +659,20 @@ class GCoderApp(App):
     @staticmethod
     def _make_banner(model: str = "", work_dir: str = "") -> RichText:
         t = RichText()
-        t.append(" /\\_/\\    ", style="bold color(99)")
-        t.append("GCoder v0.1.0\n", style="color(242)")
-        t.append("( o.o )   ", style="bold color(99)")
-        t.append(f"{model}\n" if model else "\n", style="color(242)")
-        t.append(" > ^ <    ", style="bold color(99)")
-        t.append(work_dir, style="color(242)")
+        logo = [
+            " ╭████╮",
+            " ██    ",
+            " ██  ██",
+            " ██  ██",
+            " ╰████╯",
+        ]
+        details = ["GCoder v0.1.0", model, work_dir]
+        for i, line in enumerate(logo):
+            t.append(line.ljust(13), style="bold color(99)")
+            if i < len(details):
+                t.append(details[i], style="color(242)")
+            if i < len(logo) - 1:
+                t.append("\n")
         return t
 
     def compose(self) -> ComposeResult:
